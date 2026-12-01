@@ -77,7 +77,7 @@ set(FLAG_HWASAN "-fsanitize=hwaddress -mllvm -hwasan-globals=1")
 set(FLAG_SCUDO "-fsanitize=scudo -DUSE_SCUDO")
 set(FLAG_MTE_SYNC "-march=armv8.5-a+memtag -fsanitize=memtag-stack -fsanitize-memtag-mode=sync -fsanitize=scudo -DFORCE_MTE_SYNC")
 set(FLAG_MTE_ASYNC "-march=armv8.5-a+memtag -fsanitize=memtag-stack -fsanitize-memtag-mode=async -fsanitize=scudo -DFORCE_MTE_ASYNC")
-set(FLAG_CANARY "-fstack-protector-all")
+set(FLAG_CANARY "-fstack-protector-strong")
 
 # 4. Profile łączone (kilka warstw ochrony naraz):
 #    - cfi_pac_bti: pełna ochrona sterowania (działa natywnie na wszystkich badanych chmurach ARMv9).

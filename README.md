@@ -25,7 +25,7 @@ Projekt zestawia ze sobą **3 autorskie mikro-aplikacje w C/C++** zawierające �
    - `D4`: skok pośredni o `+4` bajty w głąb funkcji z pominięciem instrukcji lądowiska `BTI`
 
 ### Badane warstwy zabezpieczeń
-- **Kompilatorowe:** `Stack Canary` (`-fstack-protector-all`), `ThinLTO + Clang CFI`, `_FORTIFY_SOURCE=3 + Bounds`
+- **Kompilatorowe:** `Stack Canary` (`-fstack-protector-strong`), `ThinLTO + Clang CFI`, `_FORTIFY_SOURCE=3 + Bounds`
 - **Sprzętowe ARM64:** `PAC` (`pac-ret`), `BTI` (`bti`), `MTE Sync` oraz `MTE Async` (`armv8.5-a+memtag`)
 - **Alokator utwardzony:** samodzielny `Scudo` (sumy kontrolne nagłówków i kwarantanna chunków bez sprzętowego MTE)
 - **Sanitizery referencyjne:** `AddressSanitizer (ASan)` oraz `HWAddressSanitizer (HWASan / ARM TBI)`
