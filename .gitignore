@@ -1,9 +1,10 @@
-# Terraform — pobrane wtyczki (providerzy) i stan lokalny
+# Pliki stanu i pobrane wtyczki Terraforma (nigdy nie wrzucamy ich do Gita)
 infra/**/.terraform/
 infra/**/terraform.tfstate
 infra/**/terraform.tfstate.backup
 infra/**/.terraform.lock.hcl
-# Klucze SSH i tokeny GCP generowane przez Terraform
+
+# Wygenerowane klucze SSH i dane logowania do chmur
 infra/**/*.pem
 infra/**/*_rsa
 infra/**/*_ed25519
@@ -11,17 +12,19 @@ infra/**/credentials.json
 infra/**/key.json
 infra/**/service-account*.json
 
-# Build artifacts
+# Katalogi budowania i zrzuty asemblera
 build/
 bin/
+assembly_review/
+results/
 
-# QEMU VM disk images and cloud-init seeds
+# Obrazy dysków dla lokalnej maszyny wirtualnej QEMU
 scripts/vm/vm_data/
 *.qcow2
 *.iso
 *.img
 
-# Python cache and datasets
+# Pliki tymczasowe Pythona i wygenerowane dane binarne
 __pycache__/
 *.pyc
 *.bin

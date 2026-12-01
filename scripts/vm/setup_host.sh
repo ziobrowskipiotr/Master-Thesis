@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -e
 
-echo "[+] Instalacja pakietów QEMU i narzędzi pomocniczych na Fedorze..."
+# Instaluje na Fedorze pakiety potrzebne do uruchomienia lokalnej maszyny ARM64 w QEMU
+echo "[+] Instalacja pakietow QEMU i narzedzi pomocniczych na Fedorze..."
 sudo dnf install -y \
     qemu-system-aarch64 \
     qemu-img \
@@ -10,4 +11,4 @@ sudo dnf install -y \
     curl \
     openssh-clients
 
-echo "[+] Pakiety zainstalowane pomyślnie!"
+echo "[+] Wszystkie pakiety zainstalowano pomyslnie!"

@@ -1,0 +1,29 @@
+#cloud-config
+package_update: true
+package_upgrade: false
+
+# Pakiety potrzebne do kompilacji C/C++ (Clang, LLD, CMake) i rysowania wykresów w Pythonie
+packages:
+  - build-essential
+  - clang
+  - llvm
+  - lld
+  - ccache
+  - cmake
+  - ninja-build
+  - time
+  - git
+  - binutils
+  - python3
+  - python3-pip
+  - python3-numpy
+  - python3-pandas
+  - python3-matplotlib
+  - python3-seaborn
+
+# Pobieramy repozytorium i od razu generujemy zbiory danych wejściowych
+runcmd:
+  - echo "Maszyna AWS Graviton4 ARM64 jest gotowa do pomiarow!" > /etc/motd
+  - git clone https://github.com/ziobrowskipiotr/Master-Thesis.git /home/ubuntu/Master-Thesis || true
+  - chown -R ubuntu:ubuntu /home/ubuntu/Master-Thesis || true
+  - su - ubuntu -c "cd /home/ubuntu/Master-Thesis && python3 scripts/generate_datasets.py --force" || true

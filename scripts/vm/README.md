@@ -1,66 +1,42 @@
-# Środowisko QEMU ARM64 (AArch64) z MTE, PAC i BTI
+# Lokalna maszyna wirtualna QEMU ARM64 (z pełną obsługą MTE, PAC i BTI)
 
-To środowisko uruchamia pełną maszynę wirtualną **ARM64** na Twojej Fedorze za pomocą emulatora QEMU, ze sprzętową emulacją:
-- **ARM MTE (Memory Tagging Extension)** (`-machine virt,mte=on`)
-- **ARM PAC (Pointer Authentication)** (`-cpu max`)
-- **ARM BTI (Branch Target Identification)** (`-cpu max`)
+Skrypty w tym katalogu stawiają na Twoim komputerze z Linuksem (np. Fedora) maszynę wirtualną **ARM64 (Ubuntu 24.04 LTS)** w emulatorze QEMU.
 
----
+W przeciwieństwie do maszyn w chmurze (AWS, Azure, GCP), tutaj mamy włączoną pełną emulację:
+- **ARM MTE** (`-M virt,mte=on`)
+- **ARM PAC oraz BTI** (`-cpu max`)
 
-## 🚀 Instrukcja krok po kroku
+> **Ważna uwaga do pracy:** QEMU na laptopie x86_64 tłumaczy instrukcje ARM64 programowo (tryb TCG). Świetnie nadaje się do sprawdzania, **czy dany atak zostaje wykryty przez MTE**, ale czasy wykonania MTE są w emulatorze wielokrotnie zawyżone względem fizycznego procesora. Dlatego czasy i koszty chmurowe mierzymy na prawdziwych procesorach ARMv9 w chmurze (`infra/aws`, `infra/azure`, `infra/gcp`), a QEMU służy do pełnej weryfikacji skuteczności detekcji (w tym MTE).
 
-### Krok 1: Instalacja zależności na Fedorze (jednorazowo)
-W terminalu na swoim laptopie uruchom:
+## Instrukcja krok po kroku
+
+### 1. Instalacja pakietów QEMU na hoście (jednorazowo)
 ```bash
 ./scripts/vm/setup_host.sh
 ```
-Zainstaluje to: `qemu-system-aarch64`, `edk2-aarch64`, `genisoimage` itp.
 
----
-
-### Krok 2: Przygotowanie dysku i obrazu Ubuntu ARM64 (jednorazowo)
-W terminalu na swoim laptopie uruchom:
+### 2. Pobranie obrazu Ubuntu 24.04 ARM64 i utworzenie dysku (jednorazowo)
 ```bash
 ./scripts/vm/init_vm.sh
 ```
-Skrypt automatycznie:
-- Pobierze oficjalny minimalny obraz **Ubuntu 24.04 LTS (Noble) ARM64** (~650 MB).
-- Skonfiguruje użytkownika `piotr` (hasło: `thesis`, sudo bez hasła).
-- Przygotuje automatyczną instalację `clang`, `cmake`, `python3-pandas`, itp.
-- Skonfiguruje automatyczne montowanie Twojego repozytorium pod `/home/piotr/Master-Thesis`.
+Skrypt pobierze oficjalny obraz chmurowy Ubuntu, utworzy użytkownika `piotr` (hasło: `thesis`), doinstaluje `clang`, `lld`, `cmake` i podmontuje katalog projektu pod `/home/piotr/Master-Thesis`.
 
----
-
-### Krok 3: Uruchomienie maszyny wirtualnej
-W terminalu na laptopie:
+### 3. Uruchomienie maszyny wirtualnej
 ```bash
 ./scripts/vm/start_vm.sh
 ```
-* **Pierwsze uruchomienie:** Może potrwać 2–3 minuty, ponieważ `cloud-init` w tle instaluje pakiety (`clang`, `cmake`).
-* **Wyjście z konsoli QEMU:** Wciśnij skrót `Ctrl + A`, a następnie klawisz `X`.
+Przy pierwszym uruchomieniu poczekaj około 2-3 minuty, aż `cloud-init` zainstaluje kompilatory. Aby wyjść z konsoli QEMU, naciśnij `Ctrl + A`, a potem `X`.
 
----
-
-### Krok 4: Połączenie przez SSH (opcjonalne, najwygodniejsze)
-Możesz zostawić maszynę działającą w jednym oknie terminala, a w drugim oknie połączyć się przez SSH:
+### 4. Połączenie przez SSH z drugiego terminala
 ```bash
 ./scripts/vm/connect_vm.sh
 ```
-(lub ręcznie: `ssh -p 2222 piotr@localhost`, hasło: `thesis`).
 
----
-
-### Krok 5: Kompilacja i testy wewnątrz maszyny ARM64
-Gdy jesteś zalogowany w maszynie wirtualnej:
+### 5. Uruchomienie testów wewnątrz maszyny ARM64
 ```bash
 cd ~/Master-Thesis
-mkdir -p build && cd build
-CC=clang CXX=clang++ cmake ..
-make -j4
+python3 scripts/generate_datasets.py --force
+python3 scripts/run_benchmarks.py --profile standard --efficacy-only --shuffle --seed 42 \
+  --environment-note "QEMU AArch64 (-M virt,mte=on -cpu max)" \
+  --output-dir results/qemu_mte_efficacy
 ```
-
-A następnie uruchomienie benchmarków:
-```bash
-python3 ../scripts/run_benchmarks.py
-```
-Pliki wynikowe zapiszą się bezpośrednio w Twoim projekcie na laptopie!

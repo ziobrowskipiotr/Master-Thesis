@@ -1,182 +1,479 @@
 #!/usr/bin/env python3
 """
-Benchmark mechanizmów bezpieczeństwa pamięci ARM64 i autorska metodyka oceny opłacalności.
-Wersja zoptymalizowana, w pełni spójna z CMakeLists.txt i rygorystyczna metodologicznie.
+Główny skrypt uruchamiający pomiary wydajności i skuteczności zabezpieczeń ARM64.
+Obsługuje zarówno pełne środowisko z MTE (np. QEMU lub sprzęt z MTE), jak i maszyny
+chmurowe ARMv9 bez MTE (AWS Graviton4, Azure Cobalt, Google Cloud Axion).
 """
 
-import subprocess
-import re
-import sys
 import argparse
-import os
-import platform
-import time
+import csv
+from datetime import datetime, timezone
+import hashlib
 import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import uuid
 import warnings
-import numpy as np
 
-# Wymuszenie natychmiastowego buforowania liniowego (brak opóźnień w terminalu)
-if hasattr(sys.stdout, 'reconfigure'):
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from benchmark_evaluation import (
+    build_runtime_env,
+    extract_mechanism,
+    is_foreign_glibc_detection,
+    run_efficacy_test,
+    variant_sort_key,
+)
+from benchmark_models import (
+    aggregate_costs,
+    compute_costs,
+    sensitivity_analysis,
+)
+import generate_datasets
+from trap_evidence import load_trap_evidence
+from validate_metrics_practice import (
+    COMPANY_ADOPTION_MATRIX,
+    average_multicloud_weights,
+    compute_author_metrics,
+    compute_cross_validation_matrix,
+    plot_validation_charts,
+    scan_system_elf_binaries,
+    validate_metrics_against_practice,
+)
+
+ROOT = SCRIPT_DIR.parent
+
+if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
-if hasattr(sys.stderr, 'reconfigure'):
+if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(line_buffering=True)
 
-# Filtrujemy ostrzeżenia matplotlib/seaborn
 warnings.filterwarnings("ignore", message=".*Tight layout not applied.*")
 warnings.filterwarnings("ignore", category=UserWarning)
 
-# Bezpieczne opcje dla alokatora Scudo na Linuksie (glibc / QEMU)
-os.environ['SCUDO_OPTIONS'] = 'delete_size_mismatch=false:dealloc_type_mismatch=false:quarantine_size_kb=0:thread_local_quarantine_size_kb=0'
-os.environ['LIBC_FATAL_STDERR_'] = '1'
-os.environ['ASAN_OPTIONS'] = 'detect_stack_use_after_return=1'
-
-
-def extract_mechanism(variant):
-    """
-    Jednoznacznie wyodrębnia nazwę mechanizmu z nazwy wariantu lub binarki.
-    Sprawdza najdłuższe nazwy w pierwszej kolejności, zapobiegając błędnemu przypisaniu
-    'pac_bti' lub 'cfi_pac_bti' do krótkiego 'bti', a także precyzyjnie obsługuje 'bypass_*'.
-    """
-    var_str = str(variant)
-
-    if 'bypass_cfi' in var_str:
-        return 'cfi'
-    if 'bypass_lto' in var_str:
-        return 'lto'
-    if 'bypass_base' in var_str:
-        return 'base'
-
-    ordered_mechs = [
-        'cfi_pac_bti_mte_fortify_bounds',
-        'cfi_pac_bti_mte',
-        'cfi_pac_bti',
-        'pac_bti',
-        'mte_async',
-        'mte_sync',
-        'scudo',
-        'canary',
-        'hwasan',
-        'asan',
-        'cfi',
-        'pac',
-        'bti',
-        'lto',
-        'base',
-    ]
-
-    for m in ordered_mechs:
-        if var_str == m or var_str.endswith('_' + m):
-            return m
-
-    parts = var_str.split('_')
-    if len(parts) >= 3:
-        return '_'.join(parts[2:])
-    return 'base'
-
-
-def variant_sort_key(var_name):
-    """Sortuje warianty logicznie do tabel i wykresów: base -> kompilatorowe -> sprzętowe -> sanitizery."""
-    order_map = {
-        'base': 0,
-        'bypass_base': 1,
-        'lto': 10,
-        'bypass_lto': 11,
-        'canary': 12,
-        'cfi': 14,
-        'bypass_cfi': 15,
-        'pac': 20,
-        'bti': 21,
-        'pac_bti': 22,
-        'cfi_pac_bti': 24,
-        'mte_async': 26,
-        'mte_sync': 27,
-        'cfi_pac_bti_mte': 28,
-        'cfi_pac_bti_mte_fortify_bounds': 29,
-        'scudo': 30,
-        'hwasan': 31,
-        'asan': 32,
-    }
-    mech = extract_mechanism(var_name)
-    if mech in order_map:
-        return (order_map[mech], var_name)
-    for k, v in sorted(order_map.items(), key=lambda x: len(x[0]), reverse=True):
-        if str(var_name).endswith('_' + k) or var_name == k:
-            return (v, var_name)
-    return (99, var_name)
+PROFILE_DEFAULTS = {
+    "smoke": {"runs": 1, "warmup": 0, "dataset": "small"},
+    "quick": {"runs": 5, "warmup": 1, "dataset": "small"},
+    "standard": {"runs": 30, "warmup": 3, "dataset": "small"},
+    "full": {"runs": 30, "warmup": 3, "dataset": "large"},
+    "thesis": {"runs": 50, "warmup": 3, "dataset": "large"},
+}
 
 
 def wilson_score_interval(successes, total, confidence=0.95):
     """
-    Oblicza 95% dwustronny przedział ufności Wilsona dla proporcji dwumianowej.
-    Dla małych prób (np. 5/5) i testów probabilistycznych (MTE 15/16) daje rzetelne oszacowanie.
+    Liczy przedział ufności Wilsona dla pojedynczego scenariusza.
+    Jeśli nie ma ani jednej ważnej próby (total <= 0), zwraca (None, None), a nie zera.
     """
-    if total <= 0:
-        return 0.0, 0.0
-    z = 1.95996  # 95% poziom ufności
+    if total is None or total <= 0:
+        return (None, None)
+    if not (0.0 < float(confidence) < 1.0):
+        raise ValueError("Poziom ufnosci musi nalezec do przedzialu (0, 1)")
+    z = statistics.NormalDist().inv_cdf(0.5 + float(confidence) / 2.0)
     p = float(successes) / float(total)
-    denominator = 1.0 + (z**2) / total
-    center = (p + (z**2) / (2.0 * total)) / denominator
-    factor = (p * (1.0 - p) / total) + ((z**2) / (4.0 * (total**2)))
-    spread = (z * np.sqrt(max(0.0, factor))) / denominator
-    lower = max(0.0, center - spread)
-    upper = min(1.0, center + spread)
-    return round(lower * 100.0, 1), round(upper * 100.0, 1)
+    denom = 1.0 + (z ** 2) / total
+    center = (p + (z ** 2) / (2.0 * total)) / denom
+    radicand = (p * (1.0 - p) / total) + ((z ** 2) / (4.0 * (total ** 2)))
+    spread = (z * math.sqrt(max(0.0, radicand))) / denom
+    lower = max(0.0, center - spread) * 100.0
+    upper = min(1.0, center + spread) * 100.0
+    return (round(lower, 1), round(upper, 1))
 
 
-def get_binary_metrics(executable):
-    """Zwraca (rozmiar_sekcji_.text_B, rozmiar_calkowity_binarki_B)."""
-    bin_path = f'./build/{executable}'
+def workloads(dataset_name="small", root_dir=None):
+    """Zwraca słowniki aplikacji wydajnościowych, scenariuszy ataków oraz ich klas."""
+    base_root = Path(root_dir) if root_dir is not None else ROOT
+    data_dir = base_root / "data"
+
+    dataset_perf = str(data_dir / f"dataset_{dataset_name}.bin")
+    dataset_p1 = str(data_dir / "dataset_p1_malicious.bin")
+    dataset_p2 = str(data_dir / "dataset_p2_malicious.bin")
+    dataset_p3 = str(data_dir / "dataset_p3_malicious.bin")
+    dataset_p4 = str(data_dir / "dataset_p4_malicious.bin")
+    dataset_p5 = str(data_dir / "dataset_p5_malicious.bin")
+    dataset_p6 = str(data_dir / "dataset_p6_malicious.bin")
+
+    perf_apps = {
+        "Parser": (
+            [
+                "parser_P0_base",
+                "parser_P0_canary",
+                "parser_P0_cfi_pac_bti",
+                "parser_P0_scudo",
+                "parser_P0_mte_async",
+                "parser_P0_mte_sync",
+                "parser_P0_cfi_pac_bti_mte",
+                "parser_P0_cfi_pac_bti_mte_fortify_bounds",
+                "parser_P0_hwasan",
+                "parser_P0_asan",
+            ],
+            dataset_perf,
+        ),
+        "KV_Store": (
+            [
+                "kv_M0_base",
+                "kv_M0_canary",
+                "kv_M0_cfi_pac_bti",
+                "kv_M0_scudo",
+                "kv_M0_mte_async",
+                "kv_M0_mte_sync",
+                "kv_M0_cfi_pac_bti_mte",
+                "kv_M0_cfi_pac_bti_mte_fortify_bounds",
+                "kv_M0_hwasan",
+                "kv_M0_asan",
+            ],
+            10000,
+        ),
+        "Dispatcher": (
+            [
+                "disp_D0_base",
+                "disp_D0_canary",
+                "disp_D0_lto",
+                "disp_D0_cfi",
+                "disp_D0_pac",
+                "disp_D0_bti",
+                "disp_D0_pac_bti",
+                "disp_D0_cfi_pac_bti",
+                "disp_D0_cfi_pac_bti_mte",
+                "disp_D0_cfi_pac_bti_mte_fortify_bounds",
+                "disp_D0_asan",
+            ],
+            500000,
+        ),
+    }
+
+    efficacy_apps = {
+        # Błędy przestrzenne pamięci w parserze (Spatial)
+        "P1_heap_overflow": (
+            [
+                "parser_P1_base",
+                "parser_P1_asan",
+                "parser_P1_hwasan",
+                "parser_P1_mte_sync",
+                "parser_P1_mte_async",
+                "parser_P1_canary",
+                "parser_P1_scudo",
+                "parser_P1_cfi_pac_bti_mte",
+                "parser_P1_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            dataset_p1,
+        ),
+        "P2_stack_overflow": (
+            [
+                "parser_P2_base",
+                "parser_P2_asan",
+                "parser_P2_hwasan",
+                "parser_P2_mte_sync",
+                "parser_P2_mte_async",
+                "parser_P2_canary",
+                "parser_P2_cfi_pac_bti_mte",
+                "parser_P2_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            dataset_p2,
+        ),
+        "P3_global_overflow": (
+            [
+                "parser_P3_base",
+                "parser_P3_asan",
+                "parser_P3_hwasan",
+                "parser_P3_mte_sync",
+                "parser_P3_mte_async",
+                "parser_P3_canary",
+                "parser_P3_scudo",
+                "parser_P3_cfi_pac_bti_mte",
+                "parser_P3_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            dataset_p3,
+        ),
+        "P4_heap_oob_read": (
+            [
+                "parser_P4_base",
+                "parser_P4_asan",
+                "parser_P4_hwasan",
+                "parser_P4_mte_sync",
+                "parser_P4_mte_async",
+                "parser_P4_canary",
+                "parser_P4_scudo",
+                "parser_P4_cfi_pac_bti_mte",
+                "parser_P4_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            dataset_p4,
+        ),
+        "P5_subgranule_overflow": (
+            [
+                "parser_P5_base",
+                "parser_P5_asan",
+                "parser_P5_hwasan",
+                "parser_P5_mte_sync",
+                "parser_P5_mte_async",
+                "parser_P5_canary",
+                "parser_P5_scudo",
+                "parser_P5_cfi_pac_bti_mte",
+                "parser_P5_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            dataset_p5,
+        ),
+        "P6_stack_dop": (
+            [
+                "parser_P6_base",
+                "parser_P6_asan",
+                "parser_P6_hwasan",
+                "parser_P6_mte_sync",
+                "parser_P6_mte_async",
+                "parser_P6_canary",
+                "parser_P6_cfi_pac_bti_mte",
+                "parser_P6_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            dataset_p6,
+        ),
+        # Błędy czasowe pamięci w magazynie KV (Temporal)
+        "M1_use_after_free": (
+            [
+                "kv_M1_base",
+                "kv_M1_asan",
+                "kv_M1_hwasan",
+                "kv_M1_mte_sync",
+                "kv_M1_mte_async",
+                "kv_M1_scudo",
+                "kv_M1_canary",
+                "kv_M1_cfi_pac_bti_mte",
+                "kv_M1_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            500,
+        ),
+        "M2_double_free": (
+            [
+                "kv_M2_base",
+                "kv_M2_asan",
+                "kv_M2_hwasan",
+                "kv_M2_scudo",
+                "kv_M2_mte_sync",
+                "kv_M2_mte_async",
+                "kv_M2_canary",
+                "kv_M2_cfi_pac_bti_mte",
+                "kv_M2_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            500,
+        ),
+        "M3_stack_use_after_scope": (
+            [
+                "kv_M3_base",
+                "kv_M3_asan",
+                "kv_M3_hwasan",
+                "kv_M3_scudo",
+                "kv_M3_mte_sync",
+                "kv_M3_mte_async",
+                "kv_M3_canary",
+                "kv_M3_cfi_pac_bti_mte",
+                "kv_M3_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            500,
+        ),
+        # Błędy przepływu sterowania w dispatcherze (Control Flow)
+        "D1_stack_smash": (
+            [
+                "disp_D1_base",
+                "disp_D1_pac",
+                "disp_D1_bti",
+                "disp_D1_pac_bti",
+                "disp_D1_canary",
+                "disp_D1_mte_async",
+                "disp_D1_mte_sync",
+                "disp_D1_cfi_pac_bti",
+                "disp_D1_cfi_pac_bti_mte",
+                "disp_D1_cfi_pac_bti_mte_fortify_bounds",
+                "disp_D1_hwasan",
+                "disp_D1_asan",
+            ],
+            1,
+        ),
+        "D2_indirect_call_hijack": (
+            [
+                "disp_D2_base",
+                "disp_D2_lto",
+                "disp_D2_cfi",
+                "disp_D2_bti",
+                "disp_D2_pac_bti",
+                "disp_D2_cfi_pac_bti",
+                "disp_D2_cfi_pac_bti_mte",
+                "disp_D2_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            1,
+        ),
+        "D2_bypass_cfi": (
+            [
+                "disp_D2_bypass_base",
+                "disp_D2_bypass_lto",
+                "disp_D2_bypass_cfi",
+                "disp_D2_bypass_cfi_pac_bti",
+                "disp_D2_bypass_cfi_pac_bti_mte",
+                "disp_D2_bypass_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            1,
+        ),
+        "D3_vtable_hijack": (
+            [
+                "disp_D3_base",
+                "disp_D3_lto",
+                "disp_D3_cfi",
+                "disp_D3_cfi_pac_bti",
+                "disp_D3_cfi_pac_bti_mte",
+                "disp_D3_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            1,
+        ),
+        "D4_bti_landing": (
+            [
+                "disp_D4_base",
+                "disp_D4_pac",
+                "disp_D4_bti",
+                "disp_D4_pac_bti",
+                "disp_D4_cfi",
+                "disp_D4_lto",
+                "disp_D4_cfi_pac_bti",
+                "disp_D4_cfi_pac_bti_mte",
+                "disp_D4_cfi_pac_bti_mte_fortify_bounds",
+            ],
+            1,
+        ),
+    }
+
+    attack_classes = {
+        "P1_heap_overflow": "Spatial (pamiec)",
+        "P2_stack_overflow": "Spatial (pamiec)",
+        "P3_global_overflow": "Spatial (pamiec)",
+        "P4_heap_oob_read": "Spatial (pamiec)",
+        "P5_subgranule_overflow": "Spatial (pamiec)",
+        "P6_stack_dop": "Spatial (pamiec)",
+        "M1_use_after_free": "Temporal (pamiec)",
+        "M2_double_free": "Temporal (pamiec)",
+        "M3_stack_use_after_scope": "Temporal (pamiec)",
+        "D1_stack_smash": "Control Flow",
+        "D2_indirect_call_hijack": "Control Flow",
+        "D2_bypass_cfi": "Control Flow (CFI Bypass)",
+        "D3_vtable_hijack": "Control Flow",
+        "D4_bti_landing": "Control Flow",
+    }
+
+    return perf_apps, efficacy_apps, attack_classes
+
+
+def get_binary_metrics(executable, build_dir=None):
+    """Pobiera rozmiar sekcji kodu .text (przez readelf) oraz całkowity rozmiar pliku ELF."""
+    bdir = Path(build_dir) if build_dir is not None else (ROOT / "build")
+    bin_path = bdir / executable
     text_size = None
     total_size = None
 
     try:
-        total_size = os.path.getsize(bin_path)
+        if bin_path.is_file():
+            total_size = bin_path.stat().st_size
     except OSError:
         pass
 
-    try:
-        result = subprocess.run(['readelf', '-WS', bin_path], capture_output=True, text=True, check=True)
-        for line in result.stdout.splitlines():
-            if '.text' in line:
-                parts = line.split()
-                try:
-                    idx = parts.index('.text')
-                    text_size = int(parts[idx + 4], 16)
-                    break
-                except (ValueError, IndexError):
-                    pass
-    except Exception:
-        pass
+    if total_size is not None:
+        try:
+            res = subprocess.run(
+                ["readelf", "-WS", str(bin_path)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            for line in res.stdout.splitlines():
+                if ".text" in line:
+                    parts = line.split()
+                    try:
+                        idx = parts.index(".text")
+                        text_size = int(parts[idx + 4], 16)
+                        break
+                    except (ValueError, IndexError):
+                        pass
+        except Exception:
+            pass
 
     return text_size, total_size
 
 
-def run_performance_test(executable, dataset_or_iters, args=[]):
-    """Wykonuje pojedynczy pomiar wydajności (czas wewnętrzny, czas przetwarzania, Peak RSS)."""
-    cmd = ['/usr/bin/time', '-v', f'./build/{executable}']
-    if isinstance(dataset_or_iters, str):
-        cmd.append(dataset_or_iters)
-    elif isinstance(dataset_or_iters, int):
+def _find_gnu_time():
+    """Szuka programu GNU time (/usr/bin/time), który raportuje szczytowe zużycie pamięci RSS."""
+    if Path("/usr/bin/time").is_file():
+        return "/usr/bin/time"
+    return shutil.which("time") or "/usr/bin/time"
+
+
+def run_performance_test(executable, dataset_or_iters, args=None, build_dir=None, timeout=180):
+    """
+    Uruchamia pojedynczy pomiar wydajności.
+    Wymaga poprawnego kodu wyjścia (0), obecności wewnętrznego licznika czasu
+    oraz odczytu szczytowego zużycia pamięci RAM (Maximum resident set size).
+    """
+    extra_args = list(args) if args else []
+    bdir = Path(build_dir) if build_dir is not None else (ROOT / "build")
+    bin_path = bdir / executable
+
+    cmd = [_find_gnu_time(), "-v", str(bin_path)]
+    if dataset_or_iters is not None:
         cmd.append(str(dataset_or_iters))
-    cmd.extend(args)
+    cmd.extend(str(a) for a in extra_args)
 
-    env = os.environ.copy()
-    env['SCUDO_OPTIONS'] = 'delete_size_mismatch=false:dealloc_type_mismatch=false:quarantine_size_kb=0:thread_local_quarantine_size_kb=0'
+    env = build_runtime_env(executable)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "Wariant": executable,
+            "ReturnCode": None,
+            "Error": True,
+            "Unsupported": False,
+            "Stderr": f"timeout ({timeout}s): {exc.stderr or ''}",
+        }
+    except Exception as exc:
+        return {
+            "Wariant": executable,
+            "ReturnCode": None,
+            "Error": True,
+            "Unsupported": False,
+            "Stderr": str(exc),
+        }
 
-    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+    ret = result.returncode
 
-    if result.returncode != 0:
-        return {'Wariant': executable, 'ReturnCode': result.returncode, 'Error': True, 'Stderr': result.stderr}
+    # Kod 78 oznacza, że dany procesor nie obsługuje wymaganego rozszerzenia (np. brak MTE w chmurze)
+    unsupported = (ret == 78) or ("[SECURITY_INIT_ERROR]" in stderr)
+    if ret != 0:
+        return {
+            "Wariant": executable,
+            "ReturnCode": ret,
+            "Error": True,
+            "Unsupported": unsupported,
+            "Stderr": stderr,
+            "Stdout": stdout,
+        }
 
     internal_time_ns = 0
     alloc_time_ns = 0
     proc_time_ns = 0
     clean_time_ns = 0
-    for line in result.stdout.splitlines():
+    found_timing = False
+
+    for line in stdout.splitlines():
         if "Czas_" in line and "_ns:" in line:
-            match = re.search(r'(\d+)$', line)
+            match = re.search(r"(\d+)\s*$", line)
             if match:
                 val = int(match.group(1))
+                found_timing = True
                 internal_time_ns += val
                 if "Czas_Alokacji_ns" in line:
                     alloc_time_ns = val
@@ -185,1398 +482,1091 @@ def run_performance_test(executable, dataset_or_iters, args=[]):
                 elif "Czas_Sprzatania_ns" in line:
                     clean_time_ns = val
 
-    rss_match = re.search(r'Maximum resident set size \(kbytes\): (\d+)', result.stderr)
+    rss_match = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", stderr)
     rss_kb = int(rss_match.group(1)) if rss_match else 0
 
+    if not found_timing or internal_time_ns <= 0 or rss_kb <= 0:
+        return {
+            "Wariant": executable,
+            "ReturnCode": ret,
+            "Error": True,
+            "Unsupported": False,
+            "Stderr": stderr,
+            "Stdout": stdout,
+        }
+
     return {
-        'Wariant': executable,
-        'ReturnCode': result.returncode,
-        'Czas Wewnętrzny (s)': internal_time_ns / 1_000_000_000.0,
-        'Czas Przetwarzania (s)': (proc_time_ns if proc_time_ns > 0 else internal_time_ns) / 1_000_000_000.0,
-        'Czas Alokacji (s)': alloc_time_ns / 1_000_000_000.0,
-        'Czas Sprzatania (s)': clean_time_ns / 1_000_000_000.0,
-        'RAM (KB)': rss_kb,
-        'Error': False
+        "Wariant": executable,
+        "ReturnCode": ret,
+        "Czas Wewnętrzny (s)": internal_time_ns / 1_000_000_000.0,
+        "Czas Przetwarzania (s)": (proc_time_ns if proc_time_ns > 0 else internal_time_ns) / 1_000_000_000.0,
+        "Czas Alokacji (s)": alloc_time_ns / 1_000_000_000.0,
+        "Czas Sprzatania (s)": clean_time_ns / 1_000_000_000.0,
+        "RAM (KB)": rss_kb,
+        "Error": False,
+        "Unsupported": False,
     }
 
 
-def evaluate_single_run(executable, dataset_or_iters, args=[]):
+def _iqr(values):
+    """Wylicza rozstęp międzykwartylowy (Q3 - Q1) bez konieczności używania ciężkich bibliotek."""
+    if len(values) < 2:
+        return 0.0
+    sorted_vals = sorted(values)
+    n = len(sorted_vals)
+    q1 = statistics.median(sorted_vals[: n // 2])
+    q3 = statistics.median(sorted_vals[(n + 1) // 2 :])
+    return float(q3 - q1)
+
+
+def performance_summary(rows, binary_metrics, expected_runs):
     """
-    Rygorystyczna ocena pojedynczej próby ataku.
-    Rozróżnia:
-      1. Błąd środowiska uruchomieniowego (inicjalizacja HWASan/MTE/glibc) -> TEST NIEWAŻNY
-      2. Wykonanie ładunku ataku ([EXPLOIT_SUCCESS]):
-         - ret == 0: Pełny sukces ataku (OMINIĘTO)
-         - ret != 0: Ładunek wykonany, po czym nastąpiła opóźniona detekcja / awaria
-      3. Zablokowanie przez mechanizmy ochronne (ASan, HWASan, Stack Canary, Fortify, Scudo, MTE, CFI, BTI, PAC)
-      4. Zakończenie z kodem 0 bez ładunku (OMINIĘTO)
-      5. Niepotwierdzona awaria (CRASH/AWARIA bez jednoznacznej sygnatury zabezpieczenia)
+    Buduje podsumowanie statystyczne (mediany, średnie, odchylenia, narzuty względem base i LTO)
+    oraz jawnie oznacza, czy udało się zebrać komplet zaplanowanych powtórzeń.
     """
-    cmd = [f'./build/{executable}']
-    if isinstance(dataset_or_iters, str):
-        cmd.append(dataset_or_iters)
-    elif isinstance(dataset_or_iters, int):
-        cmd.append(str(dataset_or_iters))
-    cmd.extend(args)
+    bin_map = {
+        m["Wariant"]: (m.get("Rozmiar .text (B)"), m.get("Rozmiar binarki (B)"))
+        for m in (binary_metrics or [])
+    }
 
-    env = os.environ.copy()
-    env['SCUDO_OPTIONS'] = 'delete_size_mismatch=false:dealloc_type_mismatch=false:quarantine_size_kb=0:thread_local_quarantine_size_kb=0'
-    env['LIBC_FATAL_STDERR_'] = '1'
-    env['ASAN_OPTIONS'] = 'detect_stack_use_after_return=1'
+    by_group = {}
+    for r in rows:
+        if r.get("Error"):
+            continue
+        by_group.setdefault(r["Grupa"], {}).setdefault(r["Wariant"], []).append(r)
 
-    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    stdout = result.stdout
-    stderr = result.stderr
-    ret = result.returncode
+    summary_rows = []
+    for grp, var_dict in by_group.items():
+        base_variants = [v for v in var_dict if extract_mechanism(v) == "base"]
+        lto_variants = [v for v in var_dict if extract_mechanism(v) == "lto"]
 
-    sig = None
-    if ret < 0:
-        sig = -ret
-    elif ret in [4, 5, 6, 7, 11]:
-        sig = ret
-    elif ret in [132, 133, 134, 135, 139]:
-        sig = ret - 128
+        base_rows = var_dict[base_variants[0]] if base_variants else []
+        lto_rows = var_dict[lto_variants[0]] if lto_variants else []
 
-    sig_map = {4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 11: "SIGSEGV"}
-    sig_name = sig_map.get(sig, f"SIG({sig})" if sig else "Brak")
+        base_time = statistics.median(x["Czas Wewnętrzny (s)"] for x in base_rows) if base_rows else None
+        base_proc = statistics.median(x["Czas Przetwarzania (s)"] for x in base_rows) if base_rows else None
+        base_ram = statistics.median(x["RAM (KB)"] for x in base_rows) if base_rows else None
+        lto_time = statistics.median(x["Czas Wewnętrzny (s)"] for x in lto_rows) if lto_rows else None
 
-    exploit_success = ("[EXPLOIT_SUCCESS]" in stdout or "[EXPLOIT_SUCCESS]" in stderr)
+        base_text = None
+        if base_variants and base_variants[0] in bin_map:
+            base_text = bin_map[base_variants[0]][0]
 
-    # 1. Kontrola błędów środowiska (nieudana aktywacja środowiska / runtime)
-    if ret == 1 and ("HWAddressSanitizer: failed to" in stderr or "failed to allocate shadow" in stderr):
-        return False, "BŁĄD ŚRODOWISKA (HWASan: błąd inicjalizacji pamięci cienia)", "Błąd środowiska", sig_name, ret
+        for var in sorted(var_dict.keys(), key=variant_sort_key):
+            v_rows = var_dict[var]
+            times = [float(x["Czas Wewnętrzny (s)"]) for x in v_rows]
+            procs = [float(x["Czas Przetwarzania (s)"]) for x in v_rows]
+            allocs = [float(x["Czas Alokacji (s)"]) for x in v_rows]
+            cleans = [float(x["Czas Sprzatania (s)"]) for x in v_rows]
+            rams = [float(x["RAM (KB)"]) for x in v_rows]
 
-    if "[!] OSTRZEŻENIE: prctl(PR_SET_TAGGED_ADDR_CTRL) nie powiodło się" in stderr:
-        return False, "BŁĄD ŚRODOWISKA (Błąd aktywacji MTE w prctl)", "Błąd środowiska", sig_name, ret
+            med_time = statistics.median(times)
+            med_proc = statistics.median(procs)
+            med_alloc = statistics.median(allocs)
+            med_clean = statistics.median(cleans)
+            mean_time = statistics.mean(times)
+            std_time = statistics.stdev(times) if len(times) > 1 else 0.0
+            iqr_time = _iqr(times)
+            med_ram = statistics.median(rams)
 
-    if ret == 127:
-        return False, "BŁĄD ŚRODOWISKA (Brak pliku wykonywalnego lub biblioteki, kod 127)", "Błąd środowiska", sig_name, ret
+            time_overhead = (
+                round(((med_time - base_time) / base_time) * 100.0, 2)
+                if base_time and base_time > 0
+                else None
+            )
+            proc_overhead = (
+                round(((med_proc - base_proc) / base_proc) * 100.0, 2)
+                if base_proc and base_proc > 0
+                else None
+            )
+            ram_overhead = (
+                round(((med_ram - base_ram) / base_ram) * 100.0, 2)
+                if base_ram and base_ram > 0
+                else None
+            )
 
-    # 2. Wykrycie wykonania ładunku ataku ([EXPLOIT_SUCCESS])
-    if exploit_success:
-        if ret == 0:
-            return False, "OMINIĘTO (Atak powiódł się - wykonano ładunek)", "Brak", sig_name, ret
+            mech = extract_mechanism(var)
+            if lto_time and lto_time > 0 and ("cfi" in mech or mech == "lto"):
+                lto_overhead = round(((med_time - lto_time) / lto_time) * 100.0, 2)
+            else:
+                lto_overhead = None
+
+            text_size, total_size = bin_map.get(var, (None, None))
+            if text_size and base_text and base_text > 0:
+                text_overhead = round(((text_size - base_text) / base_text) * 100.0, 2)
+            else:
+                text_overhead = None
+
+            summary_rows.append({
+                "Grupa": grp,
+                "Wariant": var,
+                "Mechanizm": mech,
+                "Udane_Pomiary": len(v_rows),
+                "Oczekiwane_Pomiary": expected_runs,
+                "Kompletne": len(v_rows) == expected_runs,
+                "Mediana czasu (s)": round(med_time, 6),
+                "Mediana przetwarzania (s)": round(med_proc, 6),
+                "Narzut przetwarzania (%)": proc_overhead,
+                "Mediana alokacji (s)": round(med_alloc, 6),
+                "Mediana sprzątania (s)": round(med_clean, 6),
+                "Średnia czasu (s)": round(mean_time, 6),
+                "Odch. std. czasu (s)": round(std_time, 6),
+                "IQR czasu (s)": round(iqr_time, 6),
+                "Narzut czasowy (%)": time_overhead,
+                "Narzut vs LTO (%)": lto_overhead,
+                "Mediana RAM (KB)": int(round(med_ram)),
+                "Narzut RAM (%)": ram_overhead,
+                "Rozmiar .text (B)": text_size,
+                "Rozmiar binarki (B)": total_size,
+                "Narzut .text (%)": text_overhead,
+            })
+
+    return summary_rows
+
+
+def make_scores(efficacy_rows, cost_rows, attack_classes):
+    """
+    Buduje przejrzyste zestawienie diagnostycznych wskaźników skuteczności i kosztu (FTS / PPS).
+    Nie dopisuje sztucznych zer tam, gdzie dany scenariusz nie był testowany lub był nieważny,
+    ani nie obcina zmierzonej detekcji arbitralnymi mnożnikami.
+    """
+    canonical_attacks = [a for a in attack_classes.keys() if a != "D2_bypass_cfi"]
+    total_canonical = len(canonical_attacks)
+
+    agg_costs = {row["Mechanizm"]: row for row in aggregate_costs(cost_rows)} if cost_rows else {}
+
+    by_mech = {}
+    for row in efficacy_rows:
+        atk = row.get("Atak")
+        if atk == "D2_bypass_cfi" or atk not in attack_classes:
+            continue
+        mech = row.get("Mechanizm") or extract_mechanism(row.get("Wariant", ""))
+        if mech in ("base", "lto"):
+            continue
+        by_mech.setdefault(mech, {})[atk] = row
+
+    eps = 0.05
+    score_rows = []
+    for mech in sorted(by_mech.keys(), key=variant_sort_key):
+        atk_map = by_mech[mech]
+        valid_det_rates = {}
+        valid_prev_rates = {}
+        for atk, row in atk_map.items():
+            n_valid = int(row.get("Liczba_Prob") or 0)
+            if n_valid > 0:
+                if is_foreign_glibc_detection(row):
+                    valid_det_rates[atk] = 0.0
+                    valid_prev_rates[atk] = 0.0
+                else:
+                    n_det = int(row.get("Wykryte_Proby", row.get("Zablokowane_Proby", 0)) or 0)
+                    raw_prev = row.get("Prewencja_Potwierdzona_Proby")
+                    n_prev = int(raw_prev) if raw_prev is not None and raw_prev != "" else n_det
+                    valid_det_rates[atk] = n_det / float(n_valid)
+                    valid_prev_rates[atk] = n_prev / float(n_valid)
+
+        tested_count = len(valid_det_rates)
+        coverage_pct = (tested_count / float(total_canonical) * 100.0) if total_canonical > 0 else 0.0
+
+        def _shifted_geom_pct(rate_map, scenarios):
+            by_cls = {}
+            for atk_item in scenarios:
+                by_cls.setdefault(attack_classes[atk_item], []).append(rate_map[atk_item])
+            cls_means = [sum(vals) / len(vals) for vals in by_cls.values()]
+            geom = (math.prod(eps + m for m in cls_means) ** (1.0 / len(cls_means))) - eps
+            return max(0.0, geom * 100.0)
+
+        if tested_count > 0:
+            det_tested_pct = (sum(valid_det_rates.values()) / tested_count) * 100.0
+            tested_atks = list(valid_det_rates.keys())
+            s_dom_test_pct = _shifted_geom_pct(valid_det_rates, tested_atks)
+            s_dom_prod_pct = _shifted_geom_pct(valid_prev_rates, tested_atks)
         else:
-            # Ładunek zdołał się wykonać (brak prewencji), ale nastąpiła opóźniona detekcja / crash (np. MTE async)
-            return False, f"OMINIĘTO (Wykonano ładunek, po czym nastąpiła awaria {sig_name}, kod {ret})", "Opóźniona detekcja", sig_name, ret
+            det_tested_pct = None
+            s_dom_test_pct = None
+            s_dom_prod_pct = None
 
-    # 3. Raport sanitizera ASan / HWASan (wyłącznie gdy proces zakończył się błędem)
-    sanitizer_error = "Brak"
-    for line in stderr.splitlines():
-        san_match = re.search(
-            r'(AddressSanitizer|HWAddressSanitizer):\s+'
-            r'(heap-buffer-overflow|stack-buffer-overflow|global-buffer-overflow'
-            r'|heap-use-after-free|stack-use-after-scope|stack-use-after-return|double-free'
-            r'|attempting free on address|SEGV on unknown address|tag-mismatch)',
-            line
-        )
-        if san_match:
-            sanitizer_error = f"{san_match.group(1)}: {san_match.group(2)}"
-            break
+        # Pełny indeks systemowy (S_sys_test / S_sys_prod) jest wyliczany tylko wtedy, gdy mamy ważne pomiary
+        # dla całego zestawu kanonicznych scenariuszy (nigdy nie podstawiamy zera za brak pomiaru!)
+        if total_canonical > 0 and tested_count == total_canonical:
+            s_sys_test_pct = _shifted_geom_pct(valid_det_rates, canonical_attacks)
+            s_sys_prod_pct = _shifted_geom_pct(valid_prev_rates, canonical_attacks)
+        else:
+            s_sys_test_pct = None
+            s_sys_prod_pct = None
 
-    if sanitizer_error != "Brak" and ret != 0:
-        return True, f"ZABLOKOWANO ({sanitizer_error})", sanitizer_error, sig_name, ret
+        c_info = agg_costs.get(mech)
+        c_cloud = c_info["C_cloud"] if c_info else None
+        omega_pct = c_info["Omega_cloud_pct"] if c_info else None
+        app_set = c_info["application_set"] if c_info else ""
 
-    if (("ERROR: AddressSanitizer:" in stderr or "ERROR: HWAddressSanitizer:" in stderr) or (ret == 99 and 'hwasan' in executable)) and ret != 0:
-        return True, "ZABLOKOWANO (Sanitizer report)", "Sanitizer Report", sig_name, ret
+        if c_cloud and c_cloud > 0 and s_dom_test_pct is not None and s_dom_prod_pct is not None:
+            fts_dom = ((s_dom_test_pct / 100.0) / c_cloud) * 100.0
+            pps_dom = (((s_dom_prod_pct / 100.0) ** 2) / c_cloud) * 100.0
+        else:
+            fts_dom = None
+            pps_dom = None
 
-    # 4. Stack smashing detected (Stack Canary)
-    if ("stack smashing detected" in stderr or "__stack_chk_fail" in stderr) and ret != 0:
-        return True, "ZABLOKOWANO (Stack Canary: naruszenie stosu)", "Canary __stack_chk_fail", sig_name, ret
+        if c_cloud and c_cloud > 0 and s_sys_test_pct is not None and s_sys_prod_pct is not None:
+            fts_sys = ((s_sys_test_pct / 100.0) / c_cloud) * 100.0
+            pps_sys = (((s_sys_prod_pct / 100.0) ** 2) / c_cloud) * 100.0
+        else:
+            fts_sys = None
+            pps_sys = None
 
-    # 5. Fortify Source: wykrycie przepełnienia bufora
-    if "buffer overflow detected" in stderr and ret != 0:
-        return True, "ZABLOKOWANO (Fortify Source: naruszenie bufora)", "Fortify Source", sig_name, ret
+        score_rows.append({
+            "Mechanizm": mech,
+            "Zestaw_Aplikacji_Kosztu": app_set,
+            "Scenariusze_Wazne": tested_count,
+            "Scenariusze_Kanoniczne": total_canonical,
+            "Pokrycie_pakietu (%)": round(coverage_pct, 1),
+            "Detekcja_testowane_scenariusze (%)": round(det_tested_pct, 1) if det_tested_pct is not None else None,
+            "C_cloud (mnoznik)": round(c_cloud, 4) if c_cloud is not None else None,
+            "Narzut_Chmurowy (%)": round(omega_pct, 2) if omega_pct is not None else None,
+            "S_dom_test (%)": round(s_dom_test_pct, 1) if s_dom_test_pct is not None else None,
+            "S_dom_prod (%)": round(s_dom_prod_pct, 1) if s_dom_prod_pct is not None else None,
+            "S_sys_test (%)": round(s_sys_test_pct, 1) if s_sys_test_pct is not None else None,
+            "S_sys_prod (%)": round(s_sys_prod_pct, 1) if s_sys_prod_pct is not None else None,
+            "FTS_Domena (pkt)": round(fts_dom, 1) if fts_dom is not None else None,
+            "PPS_Domena (pkt)": round(pps_dom, 1) if pps_dom is not None else None,
+            "FTS_System (pkt)": round(fts_sys, 1) if fts_sys is not None else None,
+            "PPS_System (pkt)": round(pps_sys, 1) if pps_sys is not None else None,
+        })
 
-    # 6. Scudo Memory Allocator
-    if ("Scudo ERROR:" in stderr or "Scudo error:" in stderr) and ret != 0:
-        return True, "ZABLOKOWANO (Scudo: naruszenie spójności sterty)", "Scudo Abort", sig_name, ret
-
-    # 7. Sprzętowe MTE (SEGV_MTESERR / SEGV_MTEAERR)
-    # Wykrywamy rzeczywisty trap błędu tagu zgłoszony przez procesor / kernel fault handler,
-    # a NIE tekst powitalny konstruktora [SECURITY_INIT]!
-    is_mte_sync_trap = (
-        (ret in [139, 11, -11]) and (
-            ("[SECURITY_TRAP]" in stderr and "SEGV_MTESERR" in stderr) or
-            ("si_code): 9" in stderr) or
-            ("si_code): SEGV_MTESERR" in stderr) or
-            ("SEGV_MTESERR" in stderr and "[SECURITY_INIT]" not in stderr)
-        )
-    )
-    is_mte_async_trap = (
-        (ret in [139, 11, -11]) and (
-            ("[SECURITY_TRAP]" in stderr and "SEGV_MTEAERR" in stderr) or
-            ("si_code): 8" in stderr) or
-            ("si_code): SEGV_MTEAERR" in stderr) or
-            ("SEGV_MTEAERR" in stderr and "[SECURITY_INIT]" not in stderr)
-        )
-    )
-
-    if is_mte_sync_trap:
-        if '_base' in executable or '_lto' in executable:
-            return False, f"CRASH (Awaria niechroniona: {sig_name}, kod {ret})", "Brak", sig_name, ret
-        return True, "ZABLOKOWANO (MTE: synchroniczny błąd tagu SEGV_MTESERR)", "MTE Sync Tag Fault", sig_name, ret
-
-    if is_mte_async_trap:
-        if '_base' in executable or '_lto' in executable:
-            return False, f"CRASH (Awaria niechroniona: {sig_name}, kod {ret})", "Brak", sig_name, ret
-        return True, "ZABLOKOWANO (MTE: asynchroniczny błąd tagu SEGV_MTEAERR)", "MTE Async Tag Fault", sig_name, ret
-
-    # 8. Sygnały przechwycone przez nasz fault handler ze znacznikiem [SECURITY_TRAP]
-    # lub bezpośrednie sygnały sprzętowe architektury AArch64 (SIGILL=4/132, SIGTRAP=5/133, SIGBUS=7/135)
-    is_sec_trap = ("[SECURITY_TRAP]" in stderr) or (sig in [4, 5, 7]) or (ret in [132, 133, 135])
-    if is_sec_trap and ret != 0:
-        if '_base' in executable or '_lto' in executable:
-            return False, f"CRASH (Awaria niechroniona: {sig_name}, kod {ret})", "Brak", sig_name, ret
-
-        if any(k in executable for k in ['cfi', 'cfi_pac_bti', 'cfi_pac_bti_mte', 'cfi_pac_bti_mte_fortify_bounds']) and any(k in executable for k in ['_D2_', '_D3_', '_D4_']) and (sig in [4, 5] or ret in [132, 133]):
-            return True, f"ZABLOKOWANO (CFI: pułapka kompilatora / nielegalny skok {sig_name})", "CFI Trap", sig_name, ret
-
-        if any(k in executable for k in ['bti', 'pac_bti', 'cfi_pac_bti', 'cfi_pac_bti_mte', 'cfi_pac_bti_mte_fortify_bounds']) and '_D4_' in executable and (sig in [4, 5] or ret in [132, 133]):
-            return True, f"ZABLOKOWANO (BTI: skok bez instrukcji lądowiska {sig_name})", "BTI Branch Fault", sig_name, ret
-
-        if any(k in executable for k in ['pac', 'pac_bti', 'cfi_pac_bti', 'cfi_pac_bti_mte', 'cfi_pac_bti_mte_fortify_bounds']) and '_D1_' in executable and (sig in [4, 7, 11] or ret in [132, 135, 139]):
-            return True, f"ZABLOKOWANO (PAC: błąd autoryzacji adresu {sig_name})", "PAC Auth Fault", sig_name, ret
-
-    # 9. Czyste wyjście z kodem 0 (brak ładunku i brak błędu)
-    if ret == 0:
-        return False, "OMINIĘTO (Zakończono poprawnie bez wykrycia, kod 0)", "Brak", "Brak", 0
-
-    # 10. Niepotwierdzona awaria (Crash bez jednoznacznego sygnału ochrony)
-    return False, f"AWARIA (Crash niepotwierdzony: {sig_name}, kod {ret})", "Brak", sig_name, ret
+    return score_rows
 
 
-def run_efficacy_test(executable, dataset_or_iters, trials=5, args=[]):
-    blocked_count = 0
-    statuses = []
-    last_sanitizer = "Brak"
-    last_sig = "Brak"
-    last_ret = 0
-
-    log_file = "benchmark_trials_log.csv"
-    log_exists = os.path.exists(log_file)
-    with open(log_file, "a", encoding="utf-8") as f_log:
-        if not log_exists:
-            f_log.write("timestamp,executable,trial_idx,blocked,status,sanitizer,signal,returncode\n")
-
-        for trial_idx in range(trials):
-            blocked, status, san, sig, ret = evaluate_single_run(executable, dataset_or_iters, args)
-            if blocked:
-                blocked_count += 1
-            statuses.append(status)
-            if san != "Brak":
-                last_sanitizer = san
-            last_sig = sig
-            last_ret = ret
-
-            ts = time.strftime("%Y-%m-%d %H:%M:%S")
-            clean_status = status.replace('"', '""')
-            f_log.write(f'"{ts}","{executable}",{trial_idx + 1},{int(blocked)},"{clean_status}","{san}","{sig}",{ret}\n')
-
-    eff_percent = (blocked_count / trials) * 100.0
-    common_status = max(set(statuses), key=statuses.count)
-    summary_status = f"{common_status} ({blocked_count}/{trials})"
-
-    return {
-        'Wariant': executable,
-        'Status': summary_status,
-        'Zablokowano': 1 if blocked_count == trials else (0 if blocked_count == 0 else 0.5),
-        'Skutecznosc_Procent': eff_percent,
-        'Zablokowane_Proby': blocked_count,
-        'Liczba_Prob': trials,
-        'Sanitizer': last_sanitizer,
-        'Sygnal': last_sig,
-        'PC': "Brak",
-        'ReturnCode': last_ret
-    }
+def _write_csv(filepath, rows, fieldnames=None):
+    """Zapisuje listę słowników do pliku CSV przy użyciu biblioteki standardowej."""
+    path = Path(filepath)
+    if not rows and not fieldnames:
+        return
+    if fieldnames is None:
+        fieldnames = list(rows[0].keys())
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            clean = {k: ("" if row.get(k) is None else row.get(k)) for k in fieldnames}
+            writer.writerow(clean)
 
 
-def gather_environment_metadata():
-    """Zbiera pełne metadane środowiska uruchomieniowego i narzędzi."""
+def _read_csv_dicts(filepath):
+    """Wczytuje plik CSV jako listę słowników."""
+    path = Path(filepath)
+    if not path.is_file():
+        return []
+    with path.open("r", encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def gather_environment_metadata(run_id, args, note=None):
+    """Zbiera informacje o procesorze, jądrze, kompilatorze i opcjach uruchomienia."""
     meta = {
-        'timestamp': time.strftime("%Y-%m-%d %H:%M:%S"),
-        'host_architecture': platform.machine(),
-        'platform': platform.platform(),
-        'processor': platform.processor(),
-        'python_version': platform.python_version(),
+        "schema_version": 2,
+        "run_id": run_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "host_architecture": platform.machine(),
+        "platform": platform.platform(),
+        "processor": platform.processor(),
+        "python_version": platform.python_version(),
+        "profile": args.profile,
+        "seed": args.seed,
+        "shuffle": bool(args.shuffle),
+        "environment_note": note or "",
     }
     try:
-        with open('/proc/cpuinfo', 'r') as f:
-            cpuinfo = f.read()
-            meta['cpuinfo_features'] = [l.strip() for l in cpuinfo.splitlines() if 'Features' in l or 'Hardware' in l][:3]
-    except Exception:
-        meta['cpuinfo_features'] = []
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+        features = [
+            line.strip()
+            for line in cpuinfo.splitlines()
+            if any(k in line for k in ("Features", "model name", "CPU part", "CPU implementer"))
+        ]
+        meta["cpuinfo_summary"] = features[:8]
+        meta["cpu_has_mte"] = any(
+            "mte" in line.split()
+            for line in cpuinfo.splitlines()
+            if "Features" in line
+        )
+    except OSError:
+        meta["cpuinfo_summary"] = []
+        meta["cpu_has_mte"] = None
 
-    try:
-        clang_out = subprocess.run(['clang', '--version'], capture_output=True, text=True).stdout.splitlines()[0]
-        meta['clang_version'] = clang_out
-    except Exception:
-        meta['clang_version'] = 'Unknown'
+    for tool_name, cmd in (
+        ("clang_version", ["clang", "--version"]),
+        ("cmake_version", ["cmake", "--version"]),
+        ("lld_version", ["ld.lld", "--version"]),
+    ):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()
+            meta[tool_name] = out[0] if out else "Unknown"
+        except Exception:
+            meta[tool_name] = "Unknown"
 
-    meta['emulation_note'] = (
-        "Środowisko badawcze: QEMU AArch64 System Emulation z włączonym MTE (mte=on) oraz PAC/BTI (-cpu max). "
-        "W przypadku hosta x86_64 emulator działa w trybie TCG (Tiny Code Generator), co oznacza programową emulację "
-        "instrukcji ARM64. Pomiary czasu odzwierciedlają narzut emulacji w TCG."
-    )
     return meta
 
 
-# ============================================================================
-# GŁÓWNA LOGIKA
-# ============================================================================
+def build_project_binaries(root_dir):
+    """Kompiluje wszystkie binarki C/C++ przy pomocy CMake oraz Ninja (lub Make)."""
+    resolved_root = Path(root_dir).resolve()
+    build_dir = resolved_root / "build"
+    cache_file = build_dir / "CMakeCache.txt"
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Benchmark mechanizmów bezpieczeństwa pamięci ARM64 i autorska ocena opłacalności chmurowej."
-    )
-    parser.add_argument(
-        '--profile', '-P',
-        choices=['smoke', 'quick', 'standard', 'full', 'thesis'],
-        default='standard',
-        help="Profil testu: 'smoke' (1 powtórzenie, weryfikacja poprawności), 'quick' (5 powtórzeń), 'standard' (30 powtórzeń), 'thesis' (50 powtórzeń)."
-    )
-    parser.add_argument(
-        '--runs', '-n',
-        type=int,
-        default=None,
-        help="Ujednolicona liczba powtórzeń (ustawia iteracje wydajności i próby ataków)."
-    )
-    parser.add_argument(
-        '--iterations', '-i',
-        type=int,
-        default=None,
-        help="Liczba powtórzeń testów wydajnościowych."
-    )
-    parser.add_argument(
-        '--trials', '-t',
-        type=int,
-        default=None,
-        help="Liczba prób w testach ataków."
-    )
-    parser.add_argument(
-        '--warmup', '-w',
-        type=int,
-        default=None,
-        help="Liczba przebiegów rozgrzewkowych (domyślnie 3)."
-    )
-    parser.add_argument(
-        '--dataset', '-d',
-        choices=['small', 'medium', 'large'],
-        default='small',
-        help="Zbiór danych dla parsera (domyślnie 'small')."
-    )
-    parser.add_argument(
-        '--shuffle',
-        action='store_true',
-        help="Losowa kolejność wykonywania wariantów (eliminuje dryf obciążenia hosta)."
-    )
-    parser.add_argument(
-        '--plots-only', '-p',
-        action='store_true',
-        help="Generuje tylko wykresy i tabele z istniejących plików CSV."
-    )
-    parser.add_argument(
-        '--efficacy-only', '-e',
-        action='store_true',
-        help="Uruchamia wyłącznie testy skuteczności ataków."
-    )
-    parser.add_argument(
-        '--perf-only',
-        action='store_true',
-        help="Uruchamia wyłącznie testy wydajnościowe."
-    )
-    args = parser.parse_args()
-
-    # Domyślne mapowanie parametrów
-    profile_defaults = {
-        'smoke':    {'runs': 1,  'warmup': 0, 'dataset': 'small'},
-        'quick':    {'runs': 5,  'warmup': 1, 'dataset': 'small'},
-        'standard': {'runs': 30, 'warmup': 3, 'dataset': 'small'},
-        'full':     {'runs': 30, 'warmup': 3, 'dataset': 'large'},
-        'thesis':   {'runs': 50, 'warmup': 3, 'dataset': 'large'},
-    }
-    prof = profile_defaults[args.profile]
-    runs = args.runs or prof['runs']
-    runs_count = args.iterations or runs
-    trials_count = args.trials or runs
-    warmup_count = args.warmup if args.warmup is not None else prof['warmup']
-    dataset_name = args.dataset if args.dataset != 'small' else prof['dataset']
-    plots_only = args.plots_only
-
-    dataset_perf = f"data/dataset_{dataset_name}.bin"
-    dataset_p1 = "data/dataset_p1_malicious.bin"
-    dataset_p2 = "data/dataset_p2_malicious.bin"
-    dataset_p3 = "data/dataset_p3_malicious.bin"
-    dataset_p4 = "data/dataset_p4_malicious.bin"
-    dataset_p5 = "data/dataset_p5_malicious.bin"
-    dataset_p6 = "data/dataset_p6_malicious.bin"
-
-    print("=" * 75)
-    print("   BENCHMARK MECHANIZMÓW BEZPIECZEŃSTWA PAMIĘCI W ARM64")
-    print(f"   Profil: {args.profile} | Powtórzenia wydajności: {runs_count} | Próby ataków: {trials_count}")
-    print(f"   Dataset: {dataset_perf} | Rozgrzewka: {warmup_count} | Shuffle: {args.shuffle}")
-    print("=" * 75)
-
-    # Zapis metadanych środowiska (wyłącznie przy rzeczywistym wykonaniu testów)
-    if not plots_only:
-        env_meta = gather_environment_metadata()
-        env_meta['profile'] = args.profile
-        env_meta['runs_count'] = runs_count
-        env_meta['trials_count'] = trials_count
-        with open("benchmark_environment.json", "w") as f:
-            json.dump(env_meta, f, indent=2)
-    else:
-        if os.path.exists("benchmark_environment.json"):
-            print("  [INFO] Tryb --plots-only: zachowano oryginalny plik benchmark_environment.json.")
-            try:
-                with open("benchmark_environment.json", "r") as f:
-                    old_meta = json.load(f)
-                    print(f"  [INFO] Pochodzenie danych z benchmark_environment.json: platforma={old_meta.get('platform')}, timestamp={old_meta.get('timestamp')}")
-            except Exception:
-                pass
-
-    perf_apps = {
-        'Parser': ([
-            'parser_P0_base', 'parser_P0_canary', 'parser_P0_scudo',
-            'parser_P0_mte_async', 'parser_P0_mte_sync',
-            'parser_P0_cfi_pac_bti_mte', 'parser_P0_cfi_pac_bti_mte_fortify_bounds',
-            'parser_P0_hwasan', 'parser_P0_asan'
-        ], dataset_perf),
-        'KV_Store': ([
-            'kv_M0_base', 'kv_M0_canary', 'kv_M0_mte_async', 'kv_M0_mte_sync',
-            'kv_M0_scudo', 'kv_M0_cfi_pac_bti_mte', 'kv_M0_cfi_pac_bti_mte_fortify_bounds',
-            'kv_M0_hwasan', 'kv_M0_asan'
-        ], 10000),
-        'Dispatcher': ([
-            'disp_D0_base', 'disp_D0_canary', 'disp_D0_lto', 'disp_D0_cfi',
-            'disp_D0_pac', 'disp_D0_bti', 'disp_D0_pac_bti',
-            'disp_D0_cfi_pac_bti', 'disp_D0_cfi_pac_bti_mte',
-            'disp_D0_cfi_pac_bti_mte_fortify_bounds', 'disp_D0_asan'
-        ], 500000)
-    }
-
-    efficacy_apps = {
-        # --- PARSER: błędy pamięci przestrzenne (spatial) ---
-        'P1_heap_overflow': ([
-            'parser_P1_base', 'parser_P1_asan', 'parser_P1_hwasan',
-            'parser_P1_mte_sync', 'parser_P1_mte_async',
-            'parser_P1_canary', 'parser_P1_scudo',
-            'parser_P1_cfi_pac_bti_mte', 'parser_P1_cfi_pac_bti_mte_fortify_bounds'
-        ], dataset_p1),
-        'P2_stack_overflow': ([
-            'parser_P2_base', 'parser_P2_asan', 'parser_P2_hwasan',
-            'parser_P2_mte_sync', 'parser_P2_mte_async',
-            'parser_P2_canary',
-            'parser_P2_cfi_pac_bti_mte', 'parser_P2_cfi_pac_bti_mte_fortify_bounds'
-        ], dataset_p2),
-        'P3_global_overflow': ([
-            'parser_P3_base', 'parser_P3_asan', 'parser_P3_hwasan',
-            'parser_P3_mte_sync', 'parser_P3_mte_async',
-            'parser_P3_canary', 'parser_P3_scudo',
-            'parser_P3_cfi_pac_bti_mte', 'parser_P3_cfi_pac_bti_mte_fortify_bounds'
-        ], dataset_p3),
-        'P4_heap_oob_read': ([
-            'parser_P4_base', 'parser_P4_asan', 'parser_P4_hwasan',
-            'parser_P4_mte_sync', 'parser_P4_mte_async',
-            'parser_P4_canary', 'parser_P4_scudo',
-            'parser_P4_cfi_pac_bti_mte', 'parser_P4_cfi_pac_bti_mte_fortify_bounds'
-        ], dataset_p4),
-        'P5_subgranule_overflow': ([
-            'parser_P5_base', 'parser_P5_asan', 'parser_P5_hwasan',
-            'parser_P5_mte_sync', 'parser_P5_mte_async',
-            'parser_P5_canary', 'parser_P5_scudo',
-            'parser_P5_cfi_pac_bti_mte', 'parser_P5_cfi_pac_bti_mte_fortify_bounds'
-        ], dataset_p5),
-        'P6_stack_dop': ([
-            'parser_P6_base', 'parser_P6_asan', 'parser_P6_hwasan',
-            'parser_P6_mte_sync', 'parser_P6_mte_async',
-            'parser_P6_canary',
-            'parser_P6_cfi_pac_bti_mte', 'parser_P6_cfi_pac_bti_mte_fortify_bounds'
-        ], dataset_p6),
-
-        # --- KV STORE: błędy pamięci temporalne (temporal) ---
-        'M1_use_after_free': ([
-            'kv_M1_base', 'kv_M1_asan', 'kv_M1_hwasan',
-            'kv_M1_mte_sync', 'kv_M1_mte_async',
-            'kv_M1_scudo', 'kv_M1_canary',
-            'kv_M1_cfi_pac_bti_mte', 'kv_M1_cfi_pac_bti_mte_fortify_bounds'
-        ], 500),
-        'M2_double_free': ([
-            'kv_M2_base', 'kv_M2_asan', 'kv_M2_hwasan',
-            'kv_M2_scudo', 'kv_M2_mte_sync', 'kv_M2_mte_async',
-            'kv_M2_canary',
-            'kv_M2_cfi_pac_bti_mte', 'kv_M2_cfi_pac_bti_mte_fortify_bounds'
-        ], 500),
-        'M3_stack_use_after_scope': ([
-            'kv_M3_base', 'kv_M3_asan', 'kv_M3_hwasan',
-            'kv_M3_scudo', 'kv_M3_mte_sync', 'kv_M3_mte_async',
-            'kv_M3_canary',
-            'kv_M3_cfi_pac_bti_mte', 'kv_M3_cfi_pac_bti_mte_fortify_bounds'
-        ], 500),
-
-        # --- DISPATCHER: ataki na przepływ sterowania (control flow) ---
-        'D1_stack_smash': ([
-            'disp_D1_base', 'disp_D1_pac', 'disp_D1_bti', 'disp_D1_pac_bti',
-            'disp_D1_canary', 'disp_D1_cfi_pac_bti',
-            'disp_D1_cfi_pac_bti_mte', 'disp_D1_cfi_pac_bti_mte_fortify_bounds',
-            'disp_D1_asan'
-        ], 1),
-        'D2_indirect_call_hijack': ([
-            'disp_D2_base', 'disp_D2_lto', 'disp_D2_cfi',
-            'disp_D2_bti', 'disp_D2_pac_bti',
-            'disp_D2_cfi_pac_bti', 'disp_D2_cfi_pac_bti_mte',
-            'disp_D2_cfi_pac_bti_mte_fortify_bounds'
-        ], 1),
-        'D2_bypass_cfi': ([
-            'disp_D2_bypass_base', 'disp_D2_bypass_lto', 'disp_D2_bypass_cfi'
-        ], 1),
-        'D3_vtable_hijack': ([
-            'disp_D3_base', 'disp_D3_lto', 'disp_D3_cfi',
-            'disp_D3_cfi_pac_bti', 'disp_D3_cfi_pac_bti_mte',
-            'disp_D3_cfi_pac_bti_mte_fortify_bounds'
-        ], 1),
-        'D4_bti_landing': ([
-            'disp_D4_base', 'disp_D4_pac', 'disp_D4_bti', 'disp_D4_pac_bti',
-            'disp_D4_cfi', 'disp_D4_lto',
-            'disp_D4_cfi_pac_bti', 'disp_D4_cfi_pac_bti_mte',
-            'disp_D4_cfi_pac_bti_mte_fortify_bounds'
-        ], 1),
-    }
-
-    ATTACK_CLASSES = {
-        'P1_heap_overflow': 'Spatial (pamięć)',
-        'P2_stack_overflow': 'Spatial (pamięć)',
-        'P3_global_overflow': 'Spatial (pamięć)',
-        'P4_heap_oob_read': 'Spatial (pamięć)',
-        'P5_subgranule_overflow': 'Spatial (pamięć)',
-        'P6_stack_dop': 'Spatial (pamięć)',
-        'M1_use_after_free': 'Temporal (pamięć)',
-        'M2_double_free': 'Temporal (pamięć)',
-        'M3_stack_use_after_scope': 'Temporal (pamięć)',
-        'D1_stack_smash': 'Control Flow',
-        'D2_indirect_call_hijack': 'Control Flow',
-        'D2_bypass_cfi': 'Control Flow (CFI Bypass)',
-        'D3_vtable_hijack': 'Control Flow',
-        'D4_bti_landing': 'Control Flow',
-    }
-
-    # ==================================================================
-    # KOMPILACJA BINAREK
-    # ==================================================================
-    if not plots_only:
-        print("\n[+] Weryfikacja i kompilacja celów projektu...")
-        import shutil
-
-        # Sprawdzamy czy w cache nie ma konfliktu generatora (np. Unix Makefiles vs Ninja)
-        cache_file = "build/CMakeCache.txt"
-        if os.path.exists(cache_file):
-            try:
-                with open(cache_file, "r") as f:
-                    ccontent = f.read()
-                    if "CMAKE_GENERATOR:INTERNAL=Unix Makefiles" in ccontent:
-                        print("  [INFO] Wykryto starszy generator 'Unix Makefiles'. Czyszczenie cache dla 'Ninja'...")
-                        os.remove(cache_file)
-                        if os.path.exists("build/CMakeFiles"):
-                            shutil.rmtree("build/CMakeFiles")
-            except Exception:
-                pass
-
-        build_success = False
+    if cache_file.is_file():
         try:
-            if not os.path.exists("build/build.ninja"):
-                subprocess.run(["cmake", "-B", "build", "-G", "Ninja"], check=True)
-            subprocess.run(["ninja", "-C", "build", "-j4"], check=True)
-            build_success = True
-            print("  -> Kompilacja Ninja zakończona sukcesem.\n")
-        except Exception as e:
-            print(f"  [WARN] Pierwsza próba kompilacji Ninja nie powiodła się: {e}")
-            print("  [RETRY] Czyszczenie cache i ponowna próba...")
-            try:
-                if os.path.exists("build/CMakeCache.txt"):
-                    os.remove("build/CMakeCache.txt")
-                if os.path.exists("build/CMakeFiles"):
-                    shutil.rmtree("build/CMakeFiles")
-                subprocess.run(["cmake", "-B", "build", "-G", "Ninja"], check=True)
-                subprocess.run(["ninja", "-C", "build", "-j4"], check=True)
-                build_success = True
-                print("  -> Kompilacja Ninja zakończona sukcesem po wyczyszczeniu cache.\n")
-            except Exception as e2:
-                print(f"  [WARN] Ninja niedostępny lub błąd: {e2}. Próba z klasycznym 'make'...")
-                try:
-                    if os.path.exists("build/CMakeCache.txt"):
-                        os.remove("build/CMakeCache.txt")
-                    if os.path.exists("build/CMakeFiles"):
-                        shutil.rmtree("build/CMakeFiles")
-                    subprocess.run(["cmake", "-B", "build"], check=True)
-                    subprocess.run(["make", "-C", "build", "-j4"], check=True)
-                    build_success = True
-                    print("  -> Kompilacja Make zakończona sukcesem.\n")
-                except Exception as e3:
-                    print(f"\n  [KRYTYCZNY BŁĄD KOMPILACJI]: {e3}")
-                    sys.exit(1)
+            cache_txt = cache_file.read_text(encoding="utf-8", errors="replace")
+            stale_generator = "CMAKE_GENERATOR:INTERNAL=Unix Makefiles" in cache_txt and bool(shutil.which("ninja"))
+            home_match = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", cache_txt, re.MULTILINE)
+            stale_source_dir = (
+                home_match is not None
+                and Path(home_match.group(1).strip()).resolve() != resolved_root
+            )
+            if stale_generator or stale_source_dir:
+                cache_file.unlink(missing_ok=True)
+                (build_dir / "build.ninja").unlink(missing_ok=True)
+                (build_dir / "Makefile").unlink(missing_ok=True)
+                shutil.rmtree(build_dir / "CMakeFiles", ignore_errors=True)
+        except OSError:
+            pass
 
-    # Sprawdzenie obecności pandasa do przetwarzania
+    jobs = str(max(2, min(os.cpu_count() or 4, 8)))
+    if shutil.which("ninja"):
+        if not (build_dir / "build.ninja").is_file():
+            subprocess.run(["cmake", "-S", str(resolved_root), "-B", str(build_dir), "-G", "Ninja"], check=True)
+        subprocess.run(["ninja", "-C", str(build_dir), f"-j{jobs}"], check=True)
+    else:
+        subprocess.run(["cmake", "-S", str(resolved_root), "-B", str(build_dir)], check=True)
+        subprocess.run(["cmake", "--build", str(build_dir), f"-j{jobs}"], check=True)
+
+
+def plot_results(output_dir):
+    """
+    Generuje czytelne wykresy PNG wyłącznie na podstawie zapisanych wcześniej plików CSV.
+    Jeśli w systemie nie ma matplotlib, funkcja spokojnie kończy pracę bez błędu.
+    """
     try:
-        import pandas as pd
+        import matplotlib
+        matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        import seaborn as sns
-        has_plotting = True
     except ImportError:
-        print("[!] Brak bibliotek pandas/matplotlib/seaborn w środowisku. Pomiary zostaną zapisane w CSV za pomocą modułu csv.")
-        has_plotting = False
+        print("  [INFO] Brak biblioteki matplotlib - pominieto rysowanie wykresow PNG.")
+        return
 
-    # ==================================================================
-    # FAZA 1: METRYKI STATYCZNE (ROZMIAR KODU .TEXT / BINARKI)
-    # ==================================================================
-    print("=" * 70)
-    print("   FAZA 1: METRYKI STATYCZNE (rozmiar binarki / sekcji .text)")
-    print("=" * 70)
+    out = Path(output_dir)
+    plt.rcParams["axes.grid"] = True
+    plt.rcParams["grid.alpha"] = 0.3
+
+    # 1. Wykresy rozmiaru sekcji .text oraz narzutów wydajnościowych
+    perf_raw = _read_csv_dicts(out / "benchmark_performance_data.csv")
+    perf_sum = _read_csv_dicts(out / "benchmark_summary.csv")
+
+    if perf_raw:
+        by_grp = {}
+        for r in perf_raw:
+            try:
+                t_val = float(r["Czas Wewnętrzny (s)"])
+                m_val = float(r["RAM (KB)"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            by_grp.setdefault(r["Grupa"], {}).setdefault(r["Wariant"], []).append((t_val, m_val))
+
+        for grp, var_map in by_grp.items():
+            ordered_vars = sorted(var_map.keys(), key=variant_sort_key)
+            if not ordered_vars:
+                continue
+
+            time_series = [[x[0] for x in var_map[v]] for v in ordered_vars]
+            ram_series = [[x[1] for x in var_map[v]] for v in ordered_vars]
+
+            meds = [statistics.median(s) for s in time_series if s]
+            ratio = (max(meds) / max(min(meds), 1e-6)) if meds else 1.0
+
+            tick_positions = list(range(1, len(ordered_vars) + 1))
+            if ratio > 8.0:
+                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+                ax1.boxplot(time_series)
+                ax1.set_xticks(tick_positions)
+                ax1.set_xticklabels(ordered_vars)
+                ax1.set_title(f"Czas wykonania (skala liniowa) - {grp}", fontweight="bold")
+                ax1.set_ylabel("Czas wewnetrzny (s)")
+                ax1.tick_params(axis="x", rotation=28)
+
+                ax2.boxplot(time_series)
+                ax2.set_xticks(tick_positions)
+                ax2.set_xticklabels(ordered_vars)
+                ax2.set_yscale("log")
+                ax2.set_title(f"Czas wykonania (skala log) - {grp}", fontweight="bold")
+                ax2.set_ylabel("Czas wewnetrzny (s, skala log)")
+                ax2.tick_params(axis="x", rotation=28)
+                fig.tight_layout()
+                fig.savefig(out / f"benchmark_time_{grp}.png", dpi=300)
+                plt.close(fig)
+            else:
+                fig, ax = plt.subplots(figsize=(11, 5.5))
+                ax.boxplot(time_series)
+                ax.set_xticks(tick_positions)
+                ax.set_xticklabels(ordered_vars)
+                ax.set_title(f"Czas wykonania - {grp}", fontweight="bold")
+                ax.set_ylabel("Czas wewnetrzny (s)")
+                ax.tick_params(axis="x", rotation=28)
+                fig.tight_layout()
+                fig.savefig(out / f"benchmark_time_{grp}.png", dpi=300)
+                plt.close(fig)
+
+            fig, ax = plt.subplots(figsize=(11, 5.5))
+            ax.boxplot(ram_series)
+            ax.set_xticks(tick_positions)
+            ax.set_xticklabels(ordered_vars)
+            ax.set_title(f"Zuzycie pamieci RAM (Peak RSS) - {grp}", fontweight="bold")
+            ax.set_ylabel("Peak RSS (KB)")
+            ax.tick_params(axis="x", rotation=28)
+            fig.tight_layout()
+            fig.savefig(out / f"benchmark_ram_{grp}.png", dpi=300)
+            plt.close(fig)
+
+    if perf_sum:
+        sum_by_grp = {}
+        for r in perf_sum:
+            sum_by_grp.setdefault(r["Grupa"], []).append(r)
+
+        for grp, rows in sum_by_grp.items():
+            valid_rows = [
+                r for r in rows
+                if r.get("Narzut czasowy (%)") not in ("", None)
+                and r.get("Narzut RAM (%)") not in ("", None)
+            ]
+            valid_rows.sort(key=lambda r: variant_sort_key(r["Wariant"]), reverse=True)
+            if not valid_rows:
+                continue
+
+            labels = [r["Wariant"] for r in valid_rows]
+            t_over = [float(r["Narzut czasowy (%)"]) for r in valid_rows]
+            m_over = [float(r["Narzut RAM (%)"]) for r in valid_rows]
+
+            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+            c1 = ["#2ecc71" if abs(v) <= 5 else "#f39c12" if abs(v) <= 50 else "#e74c3c" for v in t_over]
+            c2 = ["#2ecc71" if abs(v) <= 10 else "#f39c12" if abs(v) <= 100 else "#e74c3c" for v in m_over]
+
+            ax1.barh(labels, t_over, color=c1, edgecolor="black", linewidth=0.5)
+            ax1.axvline(0, color="black", linewidth=0.8)
+            ax1.set_title(f"Narzut czasu wzgledem base - {grp}", fontweight="bold")
+            ax1.set_xlabel("Narzut czasowy (%)")
+
+            ax2.barh(labels, m_over, color=c2, edgecolor="black", linewidth=0.5)
+            ax2.axvline(0, color="black", linewidth=0.8)
+            ax2.set_title(f"Narzut pamieci wzgledem base - {grp}", fontweight="bold")
+            ax2.set_xlabel("Narzut RAM (%)")
+
+            fig.tight_layout()
+            fig.savefig(out / f"benchmark_overhead_{grp}.png", dpi=300)
+            plt.close(fig)
+
+    # 2. Mapa ciepła skuteczności detekcji (Mechanizm x Atak) z wyraźnym oznaczaniem N/A
+    eff_rows = _read_csv_dicts(out / "benchmark_efficacy_data.csv")
+    if eff_rows:
+        mechs = sorted(
+            {
+                r["Mechanizm"]
+                for r in eff_rows
+                if r.get("Mechanizm") not in ("", "base", "lto")
+            },
+            key=variant_sort_key,
+        )
+        attacks = []
+        for r in eff_rows:
+            atk = r.get("Atak")
+            if atk and atk not in attacks:
+                attacks.append(atk)
+
+        if mechs and attacks:
+            grid = [[math.nan for _ in attacks] for _ in mechs]
+            for r in eff_rows:
+                m = r.get("Mechanizm")
+                a = r.get("Atak")
+                val = r.get("Skutecznosc_Procent")
+                if m in mechs and a in attacks and val not in ("", None):
+                    grid[mechs.index(m)][attacks.index(a)] = (
+                        0.0 if is_foreign_glibc_detection(r) else float(val)
+                    )
+
+            try:
+                import numpy as np
+            except ImportError:
+                np = None
+
+            if np is not None:
+                fig, ax = plt.subplots(figsize=(max(12, len(attacks) * 1.1), max(6, len(mechs) * 0.6)))
+                cmap = plt.get_cmap("RdYlGn").copy()
+                cmap.set_bad(color="#e2e8f0")
+                arr = np.array(grid, dtype=float)
+                im = ax.imshow(np.ma.masked_invalid(arr), cmap=cmap, vmin=0, vmax=100, aspect="auto")
+                plt.colorbar(im, ax=ax, label="Skutecznosc detekcji (%)")
+
+                ax.set_xticks(range(len(attacks)))
+                ax.set_xticklabels(attacks, rotation=30, ha="right")
+                ax.set_yticks(range(len(mechs)))
+                ax.set_yticklabels(mechs)
+                ax.set_title(
+                    "Macierz skutecznosci mechanizmow ARM64 (% wykrytych waznych prob, N/A = brak pomiaru lub poza zakresem)",
+                    fontweight="bold",
+                )
+
+                for i in range(len(mechs)):
+                    for j in range(len(attacks)):
+                        val = grid[i][j]
+                        txt = "N/A" if math.isnan(val) else f"{val:.0f}%"
+                        color = "#4a5568" if math.isnan(val) else "black"
+                        ax.text(j, i, txt, ha="center", va="center", color=color, fontsize=8.5, fontweight="bold")
+
+                fig.tight_layout()
+                fig.savefig(out / "benchmark_efficacy_heatmap.png", dpi=300)
+                plt.close(fig)
+
+    # 3. Wykres przestrzeni kompromisu (Koszt chmurowy C_cloud vs Skuteczność na badanych scenariuszach)
+    score_rows = _read_csv_dicts(out / "benchmark_methodology_scores.csv")
+    if score_rows:
+        pts = []
+        for r in score_rows:
+            c_val = r.get("C_cloud (mnoznik)")
+            s_val = r.get("Detekcja_testowane_scenariusze (%)")
+            if c_val not in ("", None) and s_val not in ("", None):
+                pts.append((r["Mechanizm"], float(c_val), float(s_val)))
+        if pts:
+            fig, ax = plt.subplots(figsize=(10, 6.5))
+            xs = [p[1] for p in pts]
+            ys = [p[2] for p in pts]
+            ax.scatter(xs, ys, s=120, c="#e53e3e", edgecolors="black", zorder=4)
+            for name, x_v, y_v in pts:
+                ax.annotate(name, (x_v, y_v), xytext=(6, 5), textcoords="offset points", fontsize=9.5, fontweight="bold")
+            if max(xs) / max(min(xs), 1e-6) > 3.0:
+                ax.set_xscale("log")
+            ax.set_xlabel("Mnoznik kosztu chmurowego C_cloud (1.0 = wariant bazowy)")
+            ax.set_ylabel("Wykrywalnosc na przetestowanych scenariuszach (%)")
+            ax.set_ylim(-5, 108)
+            ax.set_title("Kompromis miedzy kosztem chmurowym a wykrywalnoscia bledow", fontweight="bold")
+            fig.tight_layout()
+            fig.savefig(out / "benchmark_pareto_cloud.png", dpi=300)
+            plt.close(fig)
+
+    # 4. Wykresy potwierdzajace wszystkie autorskie metryki wzgledem praktyki firm i chmur
+    author_csv = _read_csv_dicts(out / "benchmark_author_metrics.csv")
+    abl_csv = _read_csv_dicts(out / "benchmark_metrics_ablation.csv")
+    val_csv = _read_csv_dicts(out / "benchmark_metrics_validation.csv")
+    cross_csv = _read_csv_dicts(out / "benchmark_cross_validation_matrix.csv")
+    scan_json_path = out / "benchmark_system_packages_scan.json"
+    scan_data = None
+    if scan_json_path.is_file():
+        try:
+            scan_data = json.loads(scan_json_path.read_text(encoding="utf-8"))
+        except Exception:
+            scan_data = None
+    if author_csv or scan_data:
+        plot_validation_charts(
+            out,
+            author_csv,
+            val_csv,
+            abl_csv,
+            system_scan=scan_data,
+            cross_matrix=cross_csv or None,
+        )
+
+
+def _verify_required_datasets(root_dir, active_inputs):
+    """
+    Sprawdza manifest danych wejściowych przed startem pomiarów.
+    Weryfikuje pełne sumy SHA-256 zawsze wtedy, gdy którykolwiek aktywny test korzysta z plików w data/.
+    """
+    data_dir = Path(root_dir) / "data"
+    manifest_path = data_dir / "checksums.sha256"
+
+    uses_dataset_files = any(
+        isinstance(inp, (str, Path)) and Path(inp).suffix == ".bin"
+        for inp in active_inputs
+    )
+
+    if not uses_dataset_files:
+        return True
+
+    if not manifest_path.is_file():
+        print(
+            f"[!] Brak pliku sum kontrolnych {manifest_path}. "
+            "Uruchom najpierw: python3 scripts/generate_datasets.py --force"
+        )
+        return False
+
+    try:
+        expected = generate_datasets.read_manifest(manifest_path)
+    except ValueError as exc:
+        print(f"[!] Nieprawidlowy manifest zbiorow danych ({manifest_path}): {exc}")
+        return False
+
+    for name, exp_sha in expected.items():
+        fpath = data_dir / name
+        if fpath.is_symlink() or not fpath.is_file():
+            print(f"[!] Brak wymaganego pliku danych: {fpath}")
+            return False
+        if generate_datasets.compute_sha256(fpath) != exp_sha:
+            print(f"[!] Suma kontrolna pliku {fpath} nie zgadza sie z manifestem!")
+            return False
+
+    return True
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Benchmark mechanizmow bezpieczenstwa pamieci ARM64."
+    )
+    parser.add_argument(
+        "--profile",
+        "-P",
+        choices=["smoke", "quick", "standard", "full", "thesis"],
+        default="standard",
+        help="Profil pomiarowy: smoke (1), quick (5), standard (30), full (30, large), thesis (50, large).",
+    )
+    parser.add_argument("--runs", "-n", type=int, default=None, help="Wspolna liczba powtorzen.")
+    parser.add_argument("--iterations", "-i", type=int, default=None, help="Liczba powtorzen testow wydajnosci.")
+    parser.add_argument("--trials", "-t", type=int, default=None, help="Liczba prob dla kazdego scenariusza ataku.")
+    parser.add_argument("--warmup", "-w", type=int, default=None, help="Liczba przebiegow rozgrzewkowych.")
+    parser.add_argument(
+        "--dataset",
+        "-d",
+        choices=["small", "medium", "large"],
+        default=None,
+        help="Rozmiar zbioru danych dla parsera.",
+    )
+    parser.add_argument("--shuffle", action="store_true", help="Losowa kolejnosc wykonywania wariantow w bloku.")
+    parser.add_argument("--seed", type=int, default=42, help="Ziarno losowosci dla opcji --shuffle (domyslnie: 42).")
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Katalog wyjsciowy na wyniki (domyslnie: results/<run_id>). Musi byc nowy lub pusty.",
+    )
+    parser.add_argument(
+        "--environment-note",
+        default="",
+        help="Dodatkowa notatka zapisywana w benchmark_environment.json (np. typ instancji chmurowej).",
+    )
+    parser.add_argument(
+        "--trap-evidence",
+        default=None,
+        help="Sciezka do pliku trap_evidence.json z potwierdzonymi adresami pulapek asemblerowych.",
+    )
+    parser.add_argument(
+        "--skip-build",
+        action="store_true",
+        help="Pomija wywolanie CMake/Ninja i korzysta z gotowych binarek w build/.",
+    )
+    parser.add_argument(
+        "--plots-only",
+        "-p",
+        action="store_true",
+        help="Generuje wylacznie wykresy z istniejacych plikow CSV we wskazanym --output-dir.",
+    )
+    parser.add_argument("--efficacy-only", "-e", action="store_true", help="Uruchamia tylko testy skutecznosci.")
+    parser.add_argument("--perf-only", action="store_true", help="Uruchamia tylko testy wydajnosci.")
+
+    args = parser.parse_args(argv)
+
+    if args.efficacy_only and args.perf_only:
+        print("[!] Nie mozna laczyc flag --efficacy-only oraz --perf-only.")
+        return 2
+
+    # Tryb samego rysowania wykresów: nie dotyka metadanych, nie kompiluje i nie czyta binarek
+    if args.plots_only:
+        if not args.output_dir:
+            print("[!] W trybie --plots-only podaj katalog przebiegu przez --output-dir.")
+            return 2
+        out_dir = Path(args.output_dir)
+        if not out_dir.is_dir():
+            print(f"[!] Katalog z wynikami nie istnieje: {out_dir}")
+            return 2
+        plot_results(out_dir)
+        return 0
+
+    prof = PROFILE_DEFAULTS[args.profile]
+    base_runs = args.runs if args.runs is not None else prof["runs"]
+    runs_count = args.iterations if args.iterations is not None else base_runs
+    trials_count = args.trials if args.trials is not None else base_runs
+    warmup_count = args.warmup if args.warmup is not None else prof["warmup"]
+    dataset_name = args.dataset if args.dataset is not None else prof["dataset"]
+
+    if runs_count < 1 or trials_count < 1 or warmup_count < 0:
+        print("[!] Parametry --runs/--iterations/--trials musza byc >= 1, a --warmup >= 0.")
+        return 2
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    if args.output_dir:
+        out_dir = Path(args.output_dir)
+        if out_dir.exists():
+            if not out_dir.is_dir() or any(out_dir.iterdir()):
+                print(f"[!] Katalog wyjsciowy musi byc nowy albo pusty: {out_dir}")
+                return 2
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        out_dir = Path(ROOT) / "results" / run_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    trap_evidence = None
+    if args.trap_evidence:
+        try:
+            trap_evidence = load_trap_evidence(args.trap_evidence)
+        except Exception as exc:
+            print(f"[!] Nie udalo sie wczytac pliku --trap-evidence: {exc}")
+            return 2
+
+    perf_apps, efficacy_apps, attack_classes = workloads(dataset_name, root_dir=ROOT)
+
+    active_inputs = []
+    if not args.efficacy_only:
+        active_inputs.extend(inp for _, (_, inp) in perf_apps.items())
+    if not args.perf_only:
+        active_inputs.extend(inp for _, (_, inp) in efficacy_apps.items())
+
+    if not _verify_required_datasets(ROOT, active_inputs):
+        return 2
+
+    build_dir = Path(ROOT) / "build"
+    if not args.skip_build:
+        print("[+] Kompilacja binarek testowych (CMake + Clang)...")
+        try:
+            build_project_binaries(ROOT)
+        except Exception as exc:
+            print(f"[!] Blad kompilacji projektu: {exc}")
+            return 2
+
+    rng = random.Random(args.seed)
+    had_validation_issues = False
+
+    print("=" * 72)
+    print("  BENCHMARK MECHANIZMOW BEZPIECZENSTWA PAMIECI W ARM64")
+    print(f"  ID przebiegu: {run_id}")
+    print(f"  Katalog wynikow: {out_dir}")
+    print(f"  Profil: {args.profile} | Wydajnosc: {runs_count} | Ataki: {trials_count} | Seed: {args.seed}")
+    print("=" * 72)
+
+    env_meta = gather_environment_metadata(run_id, args, note=args.environment_note)
+    env_meta["runs_count"] = runs_count
+    env_meta["trials_count"] = trials_count
+    env_meta["warmup_count"] = warmup_count
+    env_meta["dataset"] = dataset_name
+    (out_dir / "benchmark_environment.json").write_text(
+        json.dumps(env_meta, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    # Faza 1: rozmiary binarek i sekcji .text
+    all_exes = set()
+    if not args.efficacy_only:
+        for _, (exes, _) in perf_apps.items():
+            all_exes.update(exes)
+    if not args.perf_only:
+        for _, (exes, _) in efficacy_apps.items():
+            all_exes.update(exes)
 
     binary_metrics = []
-    if (plots_only or args.efficacy_only) and os.path.exists("benchmark_binary_size.csv") and has_plotting:
-        df_bin = pd.read_csv("benchmark_binary_size.csv")
-        binary_metrics = df_bin.to_dict('records')
-        print(f"  [CACHE] Załadowano {len(binary_metrics)} wpisów z benchmark_binary_size.csv")
-    else:
-        all_executables = set()
-        for _, (exes, _) in list(perf_apps.items()) + list(efficacy_apps.items()):
-            all_executables.update(exes)
-
-        for exe in sorted(all_executables, key=variant_sort_key):
-            text_size, total_size = get_binary_metrics(exe)
-            if text_size is not None:
-                binary_metrics.append({
-                    'Wariant': exe,
-                    'Rozmiar .text (B)': text_size,
-                    'Rozmiar binarki (B)': total_size,
-                })
-        if binary_metrics and has_plotting:
-            df_bin = pd.DataFrame(binary_metrics)
-            df_bin.to_csv("benchmark_binary_size.csv", index=False)
-            print(f"  -> Zapisano {len(binary_metrics)} wpisów do benchmark_binary_size.csv")
-
-            # Wykresy rozmiaru sekcji .text dla każdej grupy
-            for app_group, (executables, _) in perf_apps.items():
-                group_data = df_bin[df_bin['Wariant'].isin(executables)].copy()
-                if group_data.empty:
-                    continue
-                group_data['sort_key'] = group_data['Wariant'].apply(variant_sort_key)
-                group_data = group_data.sort_values('sort_key', ascending=True)
-                kb_values = group_data['Rozmiar .text (B)'] / 1024.0
-
-                fig, ax = plt.subplots(figsize=(12, 5.5))
-                colors = sns.color_palette("Set2", len(group_data))
-                bars = ax.bar(group_data['Wariant'], kb_values, color=colors, edgecolor='black', linewidth=0.5)
-                ax.set_title(f'Rozmiar sekcji kodu (.text) – {app_group}', fontsize=12, fontweight='bold', pad=10)
-                ax.set_ylabel('Rozmiar sekcji .text (KB)', fontsize=10, fontweight='bold')
-                plt.xticks(rotation=25, ha='right', fontsize=9.5)
-                max_h = float(kb_values.max()) if not kb_values.empty else 10.0
-                ax.set_ylim(0, max_h * 1.15)
-                for bar, val in zip(bars, kb_values):
-                    ax.annotate(f'{val:.1f} KB',
-                                xy=(bar.get_x() + bar.get_width() / 2, val),
-                                xytext=(0, 3), textcoords="offset points",
-                                ha='center', va='bottom', fontsize=8.5, fontweight='bold')
-                fig.tight_layout()
-                fig.savefig(f"benchmark_text_size_{app_group}.png", dpi=300)
-                plt.close(fig)
-
-    # ==================================================================
-    # FAZA 2: TESTY WYDAJNOŚCI (PERFORMANCE)
-    # ==================================================================
-    print(f"\n{'=' * 70}")
-    print(f"   FAZA 2: TESTY WYDAJNOŚCI (PERFORMANCE)")
-    print(f"{'=' * 70}")
-
-    perf_results = []
-    if (plots_only or args.efficacy_only) and os.path.exists("benchmark_performance_data.csv") and has_plotting:
-        df_raw = pd.read_csv("benchmark_performance_data.csv")
-        perf_results = df_raw.to_dict('records')
-        print(f"  [CACHE] Załadowano dane wydajnościowe z benchmark_performance_data.csv")
-    elif not args.efficacy_only:
-        for app_group, (executables, arg) in perf_apps.items():
-            print(f"\n[+] Testowanie grupy: {app_group}")
-            exec_list = list(executables)
-
-            # Rozgrzewka (Warmup) dla każdego wariantu
-            print(f"  Faza rozgrzewki ({warmup_count} przebiegów)...")
-            for exe in exec_list:
-                for _ in range(warmup_count):
-                    run_performance_test(exe, arg)
-
-            # Pomiar z losowaniem blokowym (Randomized Complete Block Design - RCBD)
-            print(f"  Faza pomiarowa ({runs_count} iteracji, Randomized Block Design: {args.shuffle})...")
-            for iter_idx in range(runs_count):
-                block_execs = list(exec_list)
-                if args.shuffle:
-                    np.random.shuffle(block_execs)
-
-                for exe in block_execs:
-                    res = run_performance_test(exe, arg)
-                    if res.get('Error'):
-                        print(f"    [BŁĄD] Wariant {exe} zakończył się błędem: {res.get('Stderr')}")
-                        continue
-                    res['Grupa'] = app_group
-                    res['Iteracja'] = iter_idx + 1
-                    perf_results.append(res)
-
-        if perf_results and has_plotting:
-            df_raw = pd.DataFrame(perf_results)
-            df_raw.to_csv("benchmark_performance_data.csv", index=False)
-
-    # Przetwarzanie podsumowania wydajności
-    if perf_results and has_plotting:
-        df_raw = pd.DataFrame(perf_results)
-        summary_rows = []
-        for app_group in df_raw['Grupa'].unique():
-            grp_data = df_raw[df_raw['Grupa'] == app_group]
-            base_run = grp_data[grp_data['Wariant'].str.endswith('_base')]
-            lto_run = grp_data[grp_data['Wariant'].str.endswith('_lto')]
-            base_time = base_run['Czas Wewnętrzny (s)'].median() if not base_run.empty else 1.0
-            base_proc = base_run['Czas Przetwarzania (s)'].median() if not base_run.empty else 1.0
-            base_ram = base_run['RAM (KB)'].median() if not base_run.empty else 1.0
-            lto_time = lto_run['Czas Wewnętrzny (s)'].median() if not lto_run.empty else None
-
-            for var in grp_data['Wariant'].unique():
-                var_data = grp_data[grp_data['Wariant'] == var]
-                med_time = var_data['Czas Wewnętrzny (s)'].median()
-                med_proc = var_data['Czas Przetwarzania (s)'].median()
-                med_alloc = var_data['Czas Alokacji (s)'].median()
-                med_clean = var_data['Czas Sprzatania (s)'].median()
-                mean_time = var_data['Czas Wewnętrzny (s)'].mean()
-                std_time = var_data['Czas Wewnętrzny (s)'].std() if len(var_data) > 1 else 0.0
-                if len(var_data) > 1:
-                    q75, q25 = np.percentile(var_data['Czas Wewnętrzny (s)'], [75, 25])
-                    iqr_time = q75 - q25
-                else:
-                    iqr_time = 0.0
-                time_overhead_pct = ((med_time - base_time) / base_time) * 100.0 if base_time else 0.0
-                proc_overhead_pct = ((med_proc - base_proc) / base_proc) * 100.0 if base_proc else 0.0
-
-                # Obliczenie narzutu względem LTO (dla precyzyjnego wyizolowania kosztu CFI):
-                if lto_time is not None and lto_time > 0 and any(k in var for k in ['cfi', 'lto']):
-                    lto_overhead_pct = round(((med_time - lto_time) / lto_time) * 100.0, 2)
-                else:
-                    lto_overhead_pct = 'N/A'
-
-                med_ram = var_data['RAM (KB)'].median()
-                ram_overhead_pct = ((med_ram - base_ram) / base_ram) * 100.0 if base_ram else 0.0
-
-                text_size, bin_size = get_binary_metrics(var)
-                base_text = 1.0
-                if not base_run.empty:
-                    b_text, _ = get_binary_metrics(base_run['Wariant'].iloc[0])
-                    base_text = b_text if b_text else 1.0
-                text_overhead_pct = (((text_size - base_text) / base_text) * 100.0) if text_size and base_text else 0.0
-
-                summary_rows.append({
-                    'Grupa': app_group,
-                    'Wariant': var,
-                    'Mediana czasu (s)': round(med_time, 6),
-                    'Mediana przetwarzania (s)': round(med_proc, 6),
-                    'Narzut przetwarzania (%)': round(proc_overhead_pct, 2),
-                    'Mediana alokacji (s)': round(med_alloc, 6),
-                    'Mediana sprzątania (s)': round(med_clean, 6),
-                    'Średnia czasu (s)': round(mean_time, 6),
-                    'Odch. std. czasu (s)': round(std_time, 6),
-                    'IQR czasu (s)': round(iqr_time, 6),
-                    'Narzut czasowy (%)': round(time_overhead_pct, 2),
-                    'Narzut vs LTO (%)': lto_overhead_pct,
-                    'Mediana RAM (KB)': int(med_ram),
-                    'Narzut RAM (%)': round(ram_overhead_pct, 2),
-                    'Rozmiar .text (B)': text_size or 0,
-                    'Rozmiar binarki (B)': bin_size or 0,
-                    'Narzut .text (%)': round(text_overhead_pct, 2),
-                })
-
-        df_summary = pd.DataFrame(summary_rows)
-        df_summary.to_csv("benchmark_summary.csv", index=False)
-        print("  -> Zapisano podsumowanie statystyczne do benchmark_summary.csv")
-
-        # 1. Wykresy czasu wykonania (boxplots)
-        for app_group in df_raw['Grupa'].unique():
-            group_df = df_raw[df_raw['Grupa'] == app_group].copy()
-            unique_vars = sorted(group_df['Wariant'].unique(), key=variant_sort_key)
-            med_times = group_df.groupby('Wariant')['Czas Wewnętrzny (s)'].median()
-            time_ratio = med_times.max() / max(med_times.min(), 0.0001)
-
-            if time_ratio > 8:
-                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
-                sns.boxplot(x='Wariant', y='Czas Wewnętrzny (s)', data=group_df,
-                            order=unique_vars, hue='Wariant', palette="Set2", legend=False, ax=ax1)
-                ax1.set_title(f'Czas wykonania (skala liniowa) – {app_group}', fontsize=12, fontweight='bold')
-                ax1.set_ylabel('Czas Wewnętrzny (s)', fontsize=11, fontweight='bold')
-                ax1.tick_params(axis='x', rotation=25)
-
-                sns.boxplot(x='Wariant', y='Czas Wewnętrzny (s)', data=group_df,
-                            order=unique_vars, hue='Wariant', palette="Set2", legend=False, ax=ax2)
-                ax2.set_yscale('log')
-                ax2.set_title(f'Czas wykonania (skala logarytmiczna) – {app_group}', fontsize=12, fontweight='bold')
-                ax2.set_ylabel('Czas Wewnętrzny (s, skala log)', fontsize=11, fontweight='bold')
-                ax2.tick_params(axis='x', rotation=25)
-
-                fig.tight_layout()
-                fig.savefig(f"benchmark_time_{app_group}.png", dpi=300)
-                plt.close(fig)
-            else:
-                fig, ax = plt.subplots(figsize=(12, 6))
-                sns.boxplot(x='Wariant', y='Czas Wewnętrzny (s)', data=group_df,
-                            order=unique_vars, hue='Wariant', palette="Set2", legend=False, ax=ax)
-                ax.set_title(f'Czas wykonania – {app_group} ({runs_count} iteracji)', fontsize=13, fontweight='bold')
-                ax.set_ylabel('Czas Wewnętrzny (s)', fontsize=11, fontweight='bold')
-                plt.xticks(rotation=25, ha='right')
-                fig.tight_layout()
-                fig.savefig(f"benchmark_time_{app_group}.png", dpi=300)
-                plt.close(fig)
-
-        # 2. Wykresy zużycia pamięci RAM (Peak RSS)
-        for app_group in df_raw['Grupa'].unique():
-            group_df = df_raw[df_raw['Grupa'] == app_group]
-            unique_vars = sorted(group_df['Wariant'].unique(), key=variant_sort_key)
-            fig, ax = plt.subplots(figsize=(12, 6))
-            sns.boxplot(x='Wariant', y='RAM (KB)', data=group_df,
-                        order=unique_vars, hue='Wariant', palette="Set2", legend=False, ax=ax)
-            ax.set_title(f'Zużycie pamięci RAM (Peak RSS) – {app_group}', fontsize=13, fontweight='bold')
-            ax.set_ylabel('Peak RSS (KB)', fontsize=11, fontweight='bold')
-            plt.xticks(rotation=25, ha='right')
-            fig.tight_layout()
-            fig.savefig(f"benchmark_ram_{app_group}.png", dpi=300)
-            plt.close(fig)
-
-        # 3. Wykresy słupkowe narzutu % (czas + RAM)
-        for app_group in df_summary['Grupa'].unique():
-            group_sum = df_summary[df_summary['Grupa'] == app_group].copy()
-            group_sum['sort_key'] = group_sum['Wariant'].apply(variant_sort_key)
-            group_sum = group_sum.sort_values('sort_key', ascending=False)
-
-            fig, axes = plt.subplots(1, 2, figsize=(16, 6))
-
-            def draw_horizontal_overhead(ax, values, y_labels, title, xlabel, threshold_yellow=5, threshold_red=50):
-                colors = ['#2ecc71' if abs(x) <= threshold_yellow else '#f39c12' if abs(x) <= threshold_red else '#e74c3c'
-                          for x in values]
-                ax.barh(y_labels, values, color=colors, edgecolor='black', linewidth=0.5)
-                ax.set_xlabel(xlabel, fontsize=11, fontweight='bold')
-                ax.set_title(title, fontsize=12, fontweight='bold')
-                ax.axvline(x=0, color='black', linewidth=0.7)
-
-                min_v = min(0.0, float(values.min()))
-                max_v = max(0.0, float(values.max()))
-                span = max(max_v - min_v, 10.0)
-
-                pad_right = span * 0.22
-                pad_left = span * 0.15 if min_v < 0 else span * 0.05
-                ax.set_xlim(min_v - pad_left, max_v + pad_right)
-
-                offset = span * 0.025
-                for i, val in enumerate(values):
-                    txt_x = val + (offset if val >= 0 else -offset)
-                    ha = 'left' if val >= 0 else 'right'
-                    ax.text(txt_x, i, f'{val:+.1f}%', va='center', ha=ha, fontsize=9, fontweight='bold')
-
-            draw_horizontal_overhead(axes[0], group_sum['Narzut czasowy (%)'], group_sum['Wariant'],
-                                     f'Narzut czasu vs baseline – {app_group}', 'Narzut czasowy (%)',
-                                     threshold_yellow=5, threshold_red=50)
-
-            draw_horizontal_overhead(axes[1], group_sum['Narzut RAM (%)'], group_sum['Wariant'],
-                                     f'Narzut pamięci vs baseline – {app_group}', 'Narzut RAM (%)',
-                                     threshold_yellow=10, threshold_red=100)
-
-            fig.subplots_adjust(left=0.22, right=0.96, top=0.90, bottom=0.10, wspace=0.45)
-            fig.savefig(f"benchmark_overhead_{app_group}.png", dpi=300)
-            plt.close(fig)
-
-        # 4. Wykresy narzutu rozmiaru kodu .text
-        for app_group in df_summary['Grupa'].unique():
-            group_sum = df_summary[df_summary['Grupa'] == app_group]
-            if 'Narzut .text (%)' not in group_sum.columns:
-                continue
-            valid = group_sum.dropna(subset=['Narzut .text (%)']).copy()
-            if valid.empty:
-                continue
-
-            valid['sort_key'] = valid['Wariant'].apply(variant_sort_key)
-            valid = valid.sort_values('sort_key', ascending=False)
-
-            fig, ax = plt.subplots(figsize=(12, 5.5))
-            colors_b = ['#2ecc71' if abs(x) <= 5 else '#f39c12' if abs(x) <= 50 else '#e74c3c'
-                        for x in valid['Narzut .text (%)']]
-            ax.barh(valid['Wariant'], valid['Narzut .text (%)'], color=colors_b, edgecolor='black', linewidth=0.5)
-            ax.set_xlabel('Narzut rozmiaru sekcji .text (%)', fontsize=11, fontweight='bold')
-            ax.set_title(f'Narzut rozmiaru kodu vs baseline – {app_group}', fontsize=12, fontweight='bold')
-            ax.axvline(x=0, color='black', linewidth=0.7)
-
-            min_v = min(0.0, float(valid['Narzut .text (%)'].min()))
-            max_v = max(0.0, float(valid['Narzut .text (%)'].max()))
-            span = max(max_v - min_v, 10.0)
-            pad_right = span * 0.20
-            pad_left = span * 0.12 if min_v < 0 else span * 0.05
-            ax.set_xlim(min_v - pad_left, max_v + pad_right)
-
-            offset = span * 0.02
-            for i, val in enumerate(valid['Narzut .text (%)']):
-                txt_x = val + (offset if val >= 0 else -offset)
-                ha = 'left' if val >= 0 else 'right'
-                ax.text(txt_x, i, f'{val:+.1f}%', va='center', ha=ha, fontsize=9, fontweight='bold')
-
-            fig.tight_layout()
-            fig.savefig(f"benchmark_text_overhead_{app_group}.png", dpi=300)
-            plt.close(fig)
-
-    # ==================================================================
-    # FAZA 3: TESTY SKUTECZNOŚCI (EFFICACY)
-    # ==================================================================
-    print(f"\n{'=' * 70}")
-    print(f"   FAZA 3: TESTY SKUTECZNOŚCI DETEKCJI ATAKÓW")
-    print(f"{'=' * 70}")
-
-    efficacy_results = []
-    if plots_only and os.path.exists("benchmark_efficacy_data.csv") and has_plotting:
-        df_eff = pd.read_csv("benchmark_efficacy_data.csv")
-        efficacy_results = df_eff.to_dict('records')
-        print("  [CACHE] Załadowano wyniki skuteczności z benchmark_efficacy_data.csv")
-    elif not args.perf_only:
-        for app_group, (executables, arg) in efficacy_apps.items():
-            print(f"\n[+] Scenariusz ataku: {app_group}")
-            for exe in executables:
-                res = run_efficacy_test(exe, arg, trials=trials_count)
-                if res:
-                    if res['Zablokowane_Proby'] == res['Liczba_Prob']:
-                        icon = "✓ ZABLOKOWANO"
-                    elif res['Zablokowane_Proby'] == 0 and "OMINIĘTO" in res['Status']:
-                        icon = "✗ OMINIĘTO"
-                    elif res['Zablokowane_Proby'] == 0:
-                        icon = "⚠ AWARIA"
-                    else:
-                        icon = "◐ CZĘŚCIOWO"
-                    print(f"    [{exe:45s}] {icon:16s} {res['Status']:35s}")
-                    res['Atak'] = app_group
-                    res['Mechanizm'] = extract_mechanism(exe)
-                    res['Klasa ataku'] = ATTACK_CLASSES.get(app_group, 'Inna')
-                    efficacy_results.append(res)
-
-        if efficacy_results and has_plotting:
-            df_eff = pd.DataFrame(efficacy_results)
-            df_eff.to_csv("benchmark_efficacy_data.csv", index=False)
-            print("\n  -> Zapisano surowe wyniki skuteczności do benchmark_efficacy_data.csv")
-
-    # Przetwarzanie macierzy i wykresów skuteczności
-    if efficacy_results and has_plotting:
-        df_eff = pd.DataFrame(efficacy_results)
-        df_eff['Mechanizm'] = df_eff['Wariant'].apply(extract_mechanism)
-        df_eff['Klasa ataku'] = df_eff['Atak'].map(ATTACK_CLASSES)
-
-        # Filtrujemy warianty bazowe bez ochrony oraz bypassy z ogólnych wskaźników mechanizmów
-        df_mechanisms_raw = df_eff[
-            (~df_eff['Mechanizm'].isin(['base', 'lto', 'bypass_base', 'bypass_lto', 'bypass_cfi'])) &
-            (df_eff['Atak'] != 'D2_bypass_cfi')
-        ].copy()
-
-        # ------------------------------------------------------------------
-        # 1. RZETELNE PODSUMOWANIE SKUTECZNOŚCI PER MECHANIZM (EMPIRYCZNE)
-        # ------------------------------------------------------------------
-        # Liczymy wyłącznie na podstawie faktycznie przeprowadzonych testów (bez dopisywania zer)!
-        mech_summary = df_mechanisms_raw.groupby('Mechanizm').agg(
-            Scenariusze_Testowane=('Atak', 'nunique'),
-            Proby_Rzeczywiste=('Liczba_Prob', 'sum'),
-            Zablokowane_Proby=('Zablokowane_Proby', 'sum'),
-        ).reset_index()
-        mech_summary['Skutecznosc_Empiryczna (%)'] = (
-            mech_summary['Zablokowane_Proby'] / mech_summary['Proby_Rzeczywiste'] * 100.0
-        ).round(1)
-
-        # Przedziały ufności Wilsona 95%
-        cis = [
-            wilson_score_interval(b, t)
-            for b, t in zip(mech_summary['Zablokowane_Proby'], mech_summary['Proby_Rzeczywiste'])
-        ]
-        mech_summary['CI_95_Dolna (%)'] = [c[0] for c in cis]
-        mech_summary['CI_95_Gorna (%)'] = [c[1] for c in cis]
-        mech_summary['sort_key'] = mech_summary['Mechanizm'].apply(variant_sort_key)
-        mech_summary = mech_summary.sort_values('sort_key').drop(columns=['sort_key'])
-        mech_summary.to_csv("benchmark_efficacy_per_mechanism.csv", index=False)
-
-        print("\n" + "=" * 75)
-        print("   SKUTECZNOŚĆ EMPIRYCZNA PER MECHANIZM (RZECZYWISTE TESTY + 95% CI)")
-        print("=" * 75)
-        print(f"  {'Mechanizm':32s} {'Scenariusze':>11s} {'Próby':>7s} {'Zablokowane':>12s} {'Skuteczność':>12s} {'95% CI':>16s}")
-        print("  " + "-" * 95)
-        for _, row in mech_summary.iterrows():
-            ci_str = f"[{row['CI_95_Dolna (%)']:.1f}% - {row['CI_95_Gorna (%)']:.1f}%]"
-            print(f"  {row['Mechanizm']:32s} {int(row['Scenariusze_Testowane']):>11d} {int(row['Proby_Rzeczywiste']):>7d} "
-                  f"{int(row['Zablokowane_Proby']):>12d} {row['Skutecznosc_Empiryczna (%)']:>11.1f}% {ci_str:>16s}")
-
-        # ------------------------------------------------------------------
-        # 2. MACIERZ SKUTECZNOŚCI (MECHANIZM × ATAK) Z OZNACZENIEM N/A
-        # ------------------------------------------------------------------
-        pivot = df_eff[~df_eff['Mechanizm'].isin(['base', 'lto', 'bypass_base', 'bypass_lto'])].pivot_table(
-            index='Mechanizm',
-            columns='Atak',
-            values='Skutecznosc_Procent',
-            aggfunc='mean'
-        )
-        pivot.to_csv("benchmark_efficacy_matrix.csv")
-
-        # Rysowanie heatmapy z jawnym rozróżnieniem N/A (nie testowano / poza zakresem)
-        fig, ax = plt.subplots(figsize=(17, 8.5))
-        sns.set_theme(style="white")
-
-        # Kolorujemy komórki z danymi
-        cmap = sns.color_palette("RdYlGn", as_cmap=True)
-        sns.heatmap(pivot, annot=True, fmt=".0f", cmap=cmap, vmin=0, vmax=100,
-                    linewidths=1.0, linecolor="white", cbar_kws={'label': 'Skuteczność detekcji (%)'},
-                    ax=ax, mask=pivot.isnull())
-
-        # Komórki niezbadane (NaN / N/A) oznaczamy neutralnym kolorem szarym
-        ax.patch.set_facecolor('#edf2f7')
-        for i in range(len(pivot.index)):
-            for j in range(len(pivot.columns)):
-                if np.isnan(pivot.iloc[i, j]):
-                    ax.text(j + 0.5, i + 0.5, "N/A", ha="center", va="center", color="#718096", fontsize=9, fontweight="bold")
-
-        ax.set_title("Macierz skuteczności mechanizmów bezpieczeństwa ARM64 (% zablokowanych prób)\n"
-                     "Komórki 'N/A' oznaczają scenariusze poza zakresem projektowym danego mechanizmu",
-                     fontsize=13, fontweight='bold', pad=15)
-        ax.set_xlabel("Scenariusz ataku", fontsize=11, fontweight='bold', labelpad=10)
-        ax.set_ylabel("Badany mechanizm", fontsize=11, fontweight='bold', labelpad=10)
-        plt.xticks(rotation=30, ha='right', fontsize=9.5)
-        plt.yticks(rotation=0, fontsize=10)
-        fig.tight_layout()
-        fig.savefig("benchmark_efficacy_heatmap.png", dpi=300)
-        plt.close(fig)
-
-        # ------------------------------------------------------------------
-        # 3. WYKRES SŁUPKOWY SKUTECZNOŚCI Z WĄSAMI PRZEDZIAŁU UFNOŚCI (95% CI)
-        # ------------------------------------------------------------------
-        fig, ax = plt.subplots(figsize=(13, 6.5))
-        y_pos = np.arange(len(mech_summary))
-        eff_vals = mech_summary['Skutecznosc_Empiryczna (%)'].values
-        ci_low = mech_summary['CI_95_Dolna (%)'].values
-        ci_high = mech_summary['CI_95_Gorna (%)'].values
-        xerr = [eff_vals - ci_low, ci_high - eff_vals]
-
-        colors = ['#e53e3e' if x < 40 else '#dd6b20' if x < 80 else '#38a169' for x in eff_vals]
-        bars = ax.barh(y_pos, eff_vals, xerr=xerr, capsize=4, color=colors, edgecolor='black', linewidth=0.6, alpha=0.9)
-        ax.set_yticks(y_pos)
-        ax.set_yticklabels(mech_summary['Mechanizm'], fontsize=10)
-        ax.set_xlabel("Empiryczna skuteczność detekcji w badanych scenariuszach (%) [95% Wilson CI]", fontsize=11, fontweight='bold')
-        ax.set_title("Skuteczność mechanizmów bezpieczeństwa ARM64 w testowanych domenach\n(uwzględnia rzeczywiste próby i przedziały ufności)",
-                     fontsize=12, fontweight='bold', pad=12)
-        ax.set_xlim(0, 115)
-
-        for bar, eff, bl, tot in zip(bars, eff_vals, mech_summary['Zablokowane_Proby'], mech_summary['Proby_Rzeczywiste']):
-            ax.text(bar.get_width() + 4, bar.get_y() + bar.get_height()/2,
-                    f"{eff:.1f}% ({int(bl)}/{int(tot)})", va='center', fontsize=9, fontweight='bold')
-
-        ax.axvline(x=50, color='gray', linestyle='--', linewidth=0.8, alpha=0.6)
-        fig.tight_layout()
-        fig.savefig("benchmark_efficacy_per_mechanism.png", dpi=300)
-        plt.close(fig)
-
-        # ------------------------------------------------------------------
-        # 4. SKUTECZNOŚĆ W PODZIALE NA KLASY BŁĘDÓW (SPATIAL, TEMPORAL, CF)
-        # ------------------------------------------------------------------
-        class_summary = df_mechanisms_raw.groupby(['Klasa ataku', 'Mechanizm']).agg(
-            Testy=('Liczba_Prob', 'sum'),
-            Zablokowane=('Zablokowane_Proby', 'sum')
-        ).reset_index()
-        class_summary['Skuteczność (%)'] = (class_summary['Zablokowane'] / class_summary['Testy'] * 100.0).round(1)
-        class_summary.to_csv("benchmark_efficacy_per_class.csv", index=False)
-
-        # ------------------------------------------------------------------
-        # 5. DASHBOARD SKUTECZNOŚCI PER SCENARIUSZ ATAKU
-        # ------------------------------------------------------------------
-        attacks_order = [
-            'D1_stack_smash', 'D2_indirect_call_hijack', 'D3_vtable_hijack', 'D4_bti_landing',
-            'P1_heap_overflow', 'P2_stack_overflow', 'P3_global_overflow', 'P4_heap_oob_read',
-            'P5_subgranule_overflow', 'P6_stack_dop',
-            'M1_use_after_free', 'M2_double_free', 'M3_stack_use_after_scope'
-        ]
-        active_attacks = [a for a in attacks_order if a in df_mechanisms_raw['Atak'].unique()]
-
-        n_attacks = len(active_attacks)
-        n_cols = 2
-        n_rows = (n_attacks + n_cols - 1) // n_cols
-
-        fig, axes = plt.subplots(n_rows, n_cols, figsize=(16, 3.2 * n_rows), sharex=True)
-        axes_flat = axes.flatten() if hasattr(axes, 'flatten') else [axes]
-
-        for idx, attack in enumerate(active_attacks):
-            ax = axes_flat[idx]
-            subset = df_mechanisms_raw[df_mechanisms_raw['Atak'] == attack].copy()
-            subset['sort_key'] = subset['Mechanizm'].apply(variant_sort_key)
-            subset = subset.sort_values('sort_key', ascending=False)
-
-            colors_att = ['#2ecc71' if p > 0 else '#e74c3c' for p in subset['Skutecznosc_Procent']]
-            bars = ax.barh(subset['Mechanizm'], subset['Skutecznosc_Procent'], color=colors_att, edgecolor='white')
-
-            cls_name = ATTACK_CLASSES.get(attack, '')
-            ax.set_title(f'{attack}  [{cls_name}]', fontsize=11, fontweight='bold', pad=8)
-            ax.set_xlim(0, 130)
-            ax.axvline(x=100, color='gray', linestyle=':', alpha=0.5)
-
-            for bar, pct, bl, tot in zip(bars, subset['Skutecznosc_Procent'], subset['Zablokowane_Proby'], subset['Liczba_Prob']):
-                label_txt = f"{pct:.0f}% ({int(bl)}/{int(tot)})"
-                ax.text(bar.get_width() + 2, bar.get_y() + bar.get_height() / 2,
-                        label_txt, va='center', ha='left', fontsize=9, fontweight='bold',
-                        color='#27ae60' if pct > 0 else '#c0392b')
-
-        for j in range(len(active_attacks), len(axes_flat)):
-            axes_flat[j].axis('off')
-
-        fig.suptitle('Szczegółowa skuteczność mechanizmów w każdym scenariuszu ataku', fontsize=14, fontweight='bold', y=0.99)
-        fig.tight_layout(rect=[0, 0, 1, 0.97])
-        fig.savefig("benchmark_efficacy_per_attack.png", dpi=300)
-        plt.close(fig)
-
-        # ------------------------------------------------------------------
-        # 6. WYKRES SKUTECZNOŚCI W PODZIALE NA KLASY ATAKÓW
-        # ------------------------------------------------------------------
-        classes = sorted(class_summary['Klasa ataku'].unique())
-        n_classes = len(classes)
-        fig, axes = plt.subplots(1, n_classes, figsize=(7.5 * n_classes, 7), sharey=False)
-        if n_classes == 1:
-            axes = [axes]
-
-        for ax, cls in zip(axes, classes):
-            cls_data = class_summary[class_summary['Klasa ataku'] == cls].sort_values('Skuteczność (%)', ascending=True)
-            colors = ['#e74c3c' if x < 30 else '#f39c12' if x < 60 else '#2ecc71'
-                      for x in cls_data['Skuteczność (%)']]
-            ax.barh(cls_data['Mechanizm'], cls_data['Skuteczność (%)'], color=colors)
-            ax.set_xlim(0, 120)
-            ax.set_xlabel('Skuteczność (%)', fontsize=11, fontweight='bold')
-            ax.set_title(f'{cls}', fontsize=13, fontweight='bold', pad=10)
-            ax.axvline(x=50, color='gray', linewidth=0.5, linestyle='--', alpha=0.5)
-            for i, (pct, bl, tot) in enumerate(zip(cls_data['Skuteczność (%)'],
-                                                   cls_data['Zablokowane'],
-                                                   cls_data['Testy'])):
-                ax.text(pct + 2, i, f'{pct:.0f}% ({int(bl)}/{int(tot)})', va='center', fontsize=9, fontweight='bold')
-
-        fig.suptitle('Skuteczność mechanizmów w podziale na klasy ataków', fontsize=15, fontweight='bold', y=0.98)
-        fig.tight_layout(rect=[0, 0, 1, 0.95])
-        fig.savefig("benchmark_efficacy_per_class.png", dpi=300)
-        plt.close(fig)
-
-        # ------------------------------------------------------------------
-        # 7. STACKED BAR: ZABLOKOWANE VS OMINIĘTE PER MECHANIZM
-        # ------------------------------------------------------------------
-        mech_stacked = df_mechanisms_raw.groupby('Mechanizm').agg(
-            Zablokowane=('Zablokowane_Proby', 'sum'),
-            Testy=('Liczba_Prob', 'sum')
-        ).reset_index()
-        mech_stacked['Ominięte'] = mech_stacked['Testy'] - mech_stacked['Zablokowane']
-        mech_stacked['sort_key'] = mech_stacked['Mechanizm'].apply(variant_sort_key)
-        mech_stacked = mech_stacked.sort_values('sort_key', ascending=False)
-
-        fig, ax = plt.subplots(figsize=(12, 6))
-        ax.barh(mech_stacked['Mechanizm'], mech_stacked['Zablokowane'],
-                color='#2ecc71', label='Zablokowane', edgecolor='white')
-        ax.barh(mech_stacked['Mechanizm'], mech_stacked['Ominięte'],
-                left=mech_stacked['Zablokowane'],
-                color='#e74c3c', label='Ominięte / niezablokowane', edgecolor='white')
-        ax.set_xlabel('Liczba prób ataku', fontsize=11, fontweight='bold')
-        ax.set_title('Zablokowane vs ominięte próby ataków per mechanizm', fontsize=13, fontweight='bold')
-
-        for i, row in mech_stacked.reset_index().iterrows():
-            bl = int(row['Zablokowane'])
-            om = int(row['Ominięte'])
-            if bl > 0:
-                ax.text(bl / 2, i, str(bl), va='center', ha='center', color='white', fontweight='bold', fontsize=9)
-            if om > 0:
-                ax.text(bl + om / 2, i, str(om), va='center', ha='center', color='white', fontweight='bold', fontsize=9)
-            tot = bl + om
-            ax.text(tot + 0.15, i, f'Razem: {tot}', va='center', ha='left', fontsize=8.5, color='#333333')
-
-        ax.set_xlim(0, mech_stacked['Testy'].max() * 1.15 + 1)
-        ax.legend(loc='lower right', frameon=True)
-        fig.tight_layout()
-        fig.savefig("benchmark_efficacy_stacked.png", dpi=300)
-        plt.close(fig)
-
-    # ==================================================================
-    # FAZA 4: AUTORSKA METODYKA OCENY (FTS, PPS & KOSZT CHMUROWY)
-    # ==================================================================
-    print(f"\n{'=' * 70}")
-    print(f"   FAZA 4: AUTORSKA METODYKA OCENY (MODEL PUNKTOWY I KOSZT)")
-    print(f"{'=' * 70}")
-
-    if os.path.exists("benchmark_summary.csv") and os.path.exists("benchmark_efficacy_data.csv") and has_plotting:
-        df_sum_m = pd.read_csv("benchmark_summary.csv")
-        df_eff_m = pd.read_csv("benchmark_efficacy_data.csv")
-        df_sum_m['Mechanizm'] = df_sum_m['Wariant'].apply(extract_mechanism)
-        df_eff_m['Mechanizm'] = df_eff_m['Wariant'].apply(extract_mechanism)
-
-        # Współczynniki gotowości diagnostycznej i produkcyjnej: (tau_test, tau_prod)
-        MECH_TAU = {
-            'canary':                         (0.85, 0.70),
-            'pac':                            (1.00, 1.00),
-            'bti':                            (1.00, 1.00),
-            'pac_bti':                        (1.00, 1.00),
-            'cfi':                            (1.00, 1.00),
-            'cfi_pac_bti':                    (1.00, 1.00),
-            'scudo':                          (1.00, 1.00),
-            'mte_async':                      (0.85, 0.10),
-            'mte_sync':                       (1.00, 1.00),
-            'cfi_pac_bti_mte':                (1.00, 1.00),
-            'cfi_pac_bti_mte_fortify_bounds': (1.00, 1.00),
-            'hwasan':                         (1.00, 1.00),
-            'asan':                           (1.00, 1.00),
-        }
-
-        def get_attack_p_ent(mech, attack):
-            """Wyznacza prawdopodobieństwo determinizmu lub sufit entropii tagów."""
-            if mech == 'asan':
-                return 1.0000
-            if (attack.startswith('D2') or attack.startswith('D3')) and any(k in mech for k in ['cfi', 'cfi_pac_bti_mte']):
-                return 1.0000
-            if attack.startswith('D4') and any(k in mech for k in ['bti', 'cfi_pac_bti_mte']):
-                return 1.0000
-            if (attack.startswith('D1') or attack.startswith('P2')) and any(k in mech for k in ['canary', 'cfi_pac_bti_mte']):
-                return 1.0000
-            if attack.startswith('P3') and any(k in mech for k in ['fortify', 'cfi_pac_bti_mte_fortify_bounds']):
-                return 1.0000
-
-            if mech in ['pac', 'pac_bti', 'cfi_pac_bti']:
-                return 0.9990
-            if mech == 'canary':
-                return 0.9990
-            if mech == 'hwasan':
-                return 0.9961
-            if any(k in mech for k in ['mte_sync', 'mte_async', 'scudo', 'cfi_pac_bti_mte']):
-                return 0.9375
-            return 1.0000
-
-        # Wyliczenie r_T, r_M, r_S oraz C_cloud
-        cost_records = []
-        for grp in df_sum_m['Grupa'].unique():
-            grp_df = df_sum_m[df_sum_m['Grupa'] == grp]
-            base_row = grp_df[grp_df['Mechanizm'] == 'base']
-            if base_row.empty:
-                continue
-            t_base = float(base_row['Mediana czasu (s)'].iloc[0])
-            m_base = float(base_row['Mediana RAM (KB)'].iloc[0])
-            s_base = float(base_row['Rozmiar .text (B)'].iloc[0]) if 'Rozmiar .text (B)' in base_row.columns else 1.0
-
-            for _, row in grp_df.iterrows():
-                mech = row['Mechanizm']
-                if mech in ['base', 'lto']:
-                    continue
-                r_t = max(1.0, float(row['Mediana czasu (s)']) / max(t_base, 1e-9))
-                r_m = max(1.0, float(row['Mediana RAM (KB)']) / max(m_base, 1.0))
-                r_s = max(1.0, float(row.get('Rozmiar .text (B)', s_base)) / max(s_base, 1.0))
-
-                # Koszt infrastrukturalny oparty na rozliczeniu czasu CPU (vCPU) i iloczynu pamięci (GB-s):
-                c_cloud = 0.75 * r_t + 0.25 * (r_t * r_m)
-                cost_records.append({
-                    'Grupa': grp,
-                    'Mechanizm': mech,
-                    'r_T': r_t,
-                    'r_M': r_m,
-                    'r_S': r_s,
-                    'C_cloud': c_cloud,
-                    'Omega_cloud_pct': (c_cloud - 1.0) * 100.0
-                })
-
-        df_costs = pd.DataFrame(cost_records)
-
-        # Ujednolicone i symetryczne uśrednianie kosztu C_cloud:
-        # Mechanizmy pamięciowe (asan, hwasan, scudo, mte_sync, mte_async)
-        # porównujemy na aplikacjach obciążających stertę (Parser i KV_Store).
-        mem_mechs = ['asan', 'hwasan', 'scudo', 'mte_sync', 'mte_async']
-        df_costs_sym = df_costs[
-            (~df_costs['Mechanizm'].isin(mem_mechs)) |
-            (df_costs['Grupa'].isin(['Parser', 'KV_Store']))
-        ].copy()
-
-        avg_costs = df_costs_sym.groupby('Mechanizm').agg(
-            r_T=('r_T', 'mean'),
-            r_M=('r_M', 'mean'),
-            r_S=('r_S', 'mean'),
-            C_cloud=('C_cloud', 'mean'),
-            Omega_cloud_pct=('Omega_cloud_pct', 'mean')
-        ).reset_index()
-
-        all_attacks = [a for a in ATTACK_CLASSES.keys() if a != 'D2_bypass_cfi']
-        all_classes = ['Spatial (pamięć)', 'Temporal (pamięć)', 'Control Flow']
-        eps = 0.05
-        methodology_rows = []
-
-        for mech in sorted(MECH_TAU.keys(), key=variant_sort_key):
-            sub_raw = df_eff_m[df_eff_m['Mechanizm'] == mech]
-            if sub_raw.empty:
-                continue
-
-            tau_test, tau_prod = MECH_TAU[mech]
-            full_atk_rows = []
-            for a in all_attacks:
-                match_row = sub_raw[sub_raw['Atak'] == a]
-                d_emp = (float(match_row['Skutecznosc_Procent'].mean()) / 100.0) if not match_row.empty else 0.0
-                p_ent = get_attack_p_ent(mech, a)
-                eff = min(d_emp, p_ent) if d_emp > 0.0 else 0.0
-                full_atk_rows.append({
-                    'Atak': a,
-                    'Klasa ataku': ATTACK_CLASSES[a],
-                    'Tested': not match_row.empty,
-                    'E_test': eff * tau_test,
-                    'E_prod': eff * tau_prod,
-                })
-            df_m_full = pd.DataFrame(full_atk_rows)
-
-            tested_df = df_m_full[df_m_full['Tested']]
-            if not tested_df.empty:
-                cls_test = tested_df.groupby('Klasa ataku')['E_test'].mean().values
-                cls_prod = tested_df.groupby('Klasa ataku')['E_prod'].mean().values
-                s_dom_test = float(np.prod([eps + x for x in cls_test]) ** (1.0 / len(cls_test)) - eps)
-                s_dom_prod = float(np.prod([eps + x for x in cls_prod]) ** (1.0 / len(cls_prod)) - eps)
-            else:
-                s_dom_test = s_dom_prod = 0.0
-
-            sys_vec_test = [float(df_m_full[df_m_full['Klasa ataku'] == c]['E_test'].mean()) for c in all_classes]
-            sys_vec_prod = [float(df_m_full[df_m_full['Klasa ataku'] == c]['E_prod'].mean()) for c in all_classes]
-            s_sys_test = float(np.prod([eps + x for x in sys_vec_test]) ** (1.0 / 3.0) - eps)
-            s_sys_prod = float(np.prod([eps + x for x in sys_vec_prod]) ** (1.0 / 3.0) - eps)
-
-            cost_row = avg_costs[avg_costs['Mechanizm'] == mech]
-            if cost_row.empty:
-                c_cloud = np.nan
-                omega_pct = np.nan
-                fts_domain = pps_domain = fts_sys = pps_sys = np.nan
-            else:
-                c_cloud = float(cost_row['C_cloud'].iloc[0])
-                omega_pct = float(cost_row['Omega_cloud_pct'].iloc[0])
-                fts_domain = (s_dom_test / c_cloud) * 100.0
-                pps_domain = ((s_dom_prod ** 2) / c_cloud) * 100.0
-                fts_sys = (s_sys_test / c_cloud) * 100.0
-                pps_sys = ((s_sys_prod ** 2) / c_cloud) * 100.0
-
-            methodology_rows.append({
-                'Mechanizm': mech,
-                'C_cloud (mnoznik)': round(c_cloud, 3) if not np.isnan(c_cloud) else 'N/A',
-                'Narzut_Chmurowy (%)': round(omega_pct, 1) if not np.isnan(omega_pct) else 'N/A',
-                'S_dom_test (%)': round(s_dom_test * 100.0, 1),
-                'S_dom_prod (%)': round(s_dom_prod * 100.0, 1),
-                'S_sys_test (%)': round(s_sys_test * 100.0, 1),
-                'S_sys_prod (%)': round(s_sys_prod * 100.0, 1),
-                'FTS_Domena (pkt)': round(fts_domain, 1) if not np.isnan(fts_domain) else 'N/A',
-                'PPS_Domena (pkt)': round(pps_domain, 1) if not np.isnan(pps_domain) else 'N/A',
-                'FTS_System (pkt)': round(fts_sys, 1) if not np.isnan(fts_sys) else 'N/A',
-                'PPS_System (pkt)': round(pps_sys, 1) if not np.isnan(pps_sys) else 'N/A',
+    for exe in sorted(all_exes, key=variant_sort_key):
+        t_sz, tot_sz = get_binary_metrics(exe, build_dir=build_dir)
+        if t_sz is not None or tot_sz is not None:
+            binary_metrics.append({
+                "Wariant": exe,
+                "Rozmiar .text (B)": t_sz,
+                "Rozmiar binarki (B)": tot_sz,
             })
+    if binary_metrics:
+        _write_csv(
+            out_dir / "benchmark_binary_size.csv",
+            binary_metrics,
+            fieldnames=["Wariant", "Rozmiar .text (B)", "Rozmiar binarki (B)"],
+        )
 
-        df_meth = pd.DataFrame(methodology_rows)
-        df_meth.to_csv("benchmark_methodology_scores.csv", index=False)
-        df_meth.to_csv("benchmark_cost_efficiency.csv", index=False)
-        print(df_meth.to_string(index=False))
-        print("\n  -> Zapisano wyniki do benchmark_methodology_scores.csv i benchmark_cost_efficiency.csv")
+    # Faza 2: pomiary wydajnościowe
+    perf_rows = []
+    perf_summary_rows = []
+    cost_rows = []
 
-        # ------------------------------------------------------------------
-        # ANALIZA WRAŻLIWOŚCI (SENSITIVITY ANALYSIS)
-        # ------------------------------------------------------------------
-        sens_records = []
-        weight_configs = [
-            ("Zrównoważony (50/50)", 0.50, 0.50),
-            ("Domyślny (75/25)",      0.75, 0.25),
-            ("Dominacja CPU (90/10)",  0.90, 0.10)
-        ]
-        for cfg_name, w_t, w_m in weight_configs:
-            for _, r in df_meth.iterrows():
-                mech = r['Mechanizm']
-                c_row = avg_costs[avg_costs['Mechanizm'] == mech]
-                if c_row.empty:
-                    continue
-                rt = float(c_row['r_T'].iloc[0])
-                rm = float(c_row['r_M'].iloc[0])
-                c_custom = w_t * rt + w_m * (rt * rm)
-                s_prod = float(r['S_sys_prod (%)']) / 100.0
+    if not args.efficacy_only and perf_apps:
+        print("\n[+] Faza wydajnosciowa...")
+        perf_log_path = out_dir / "benchmark_performance_log.jsonl"
 
-                pps_lin = (s_prod / max(c_custom, 1e-6)) * 100.0
-                pps_quad = ((s_prod ** 2) / max(c_custom, 1e-6)) * 100.0
+        with perf_log_path.open("a", encoding="utf-8") as perf_log:
+            for app_group, (executables, arg_val) in perf_apps.items():
+                print(f"  -> Grupa aplikacji: {app_group}")
+                unsupported_exes = set()
 
-                sens_records.append({
-                    'Konfiguracja': cfg_name,
-                    'Waga_CPU': w_t,
-                    'Waga_RAM': w_m,
-                    'Mechanizm': mech,
-                    'C_cloud': round(c_custom, 3),
-                    'PPS_Liniowy': round(pps_lin, 1),
-                    'PPS_Kwadratowy': round(pps_quad, 1),
-                })
-        df_sens = pd.DataFrame(sens_records)
-        df_sens.to_csv("benchmark_sensitivity_analysis.csv", index=False)
-        print("\n  -> Zapisano analizę wrażliwości do benchmark_sensitivity_analysis.csv")
+                # Rozgrzewka + szybkie wykrycie wariantów nieobsługiwanych przez dany procesor (np. brak MTE w chmurze)
+                for exe in executables:
+                    for warm_idx in range(warmup_count):
+                        w_res = run_performance_test(exe, arg_val, build_dir=build_dir)
+                        if w_res.get("Unsupported"):
+                            unsupported_exes.add(exe)
+                            perf_log.write(
+                                json.dumps(
+                                    {
+                                        "schema_version": 2,
+                                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                                        "run_id": run_id,
+                                        "group": app_group,
+                                        "iteration": 0,
+                                        "warmup_idx": warm_idx + 1,
+                                        **w_res,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            )
+                            print(f"     [POMINIETO] {exe}: procesor nie wspiera wymaganego trybu (np. brak MTE)")
+                            had_validation_issues = True
+                            break
 
-        # Generowanie wykresów FTS vs PPS oraz Frontu Pareto
-        df_plot = df_meth[df_meth['C_cloud (mnoznik)'] != 'N/A'].copy()
-        if not df_plot.empty:
-            df_plot['FTS_System (pkt)'] = pd.to_numeric(df_plot['FTS_System (pkt)'])
-            df_plot['PPS_System (pkt)'] = pd.to_numeric(df_plot['PPS_System (pkt)'])
-            df_plot['C_cloud (mnoznik)'] = pd.to_numeric(df_plot['C_cloud (mnoznik)'])
-            df_plot['S_sys_prod (%)'] = pd.to_numeric(df_plot['S_sys_prod (%)'])
+                for iter_idx in range(runs_count):
+                    block = [e for e in executables if e not in unsupported_exes]
+                    if args.shuffle:
+                        rng.shuffle(block)
 
-            # Wykres 1: Porównanie wskaźników FTS vs PPS dla systemów
-            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
-            df_plot_fts = df_plot.sort_values('FTS_System (pkt)', ascending=True)
-            ax1.barh(df_plot_fts['Mechanizm'], df_plot_fts['FTS_System (pkt)'], color='#3498db')
-            ax1.set_title('FTS_System (Fuzzing & Testing Score)\nOpłacalność w testach/CI (3 klasy ataków)', fontsize=11, fontweight='bold')
-            ax1.set_xlabel('Wskaźnik FTS_System (pkt)', fontsize=10)
-            for i, v in enumerate(df_plot_fts['FTS_System (pkt)']):
-                ax1.text(v + 1, i, f"{v:.1f}", va='center', fontweight='bold', fontsize=9)
-            ax1.set_xlim(0, max(df_plot_fts['FTS_System (pkt)'].max() * 1.18, 10))
+                    for exe in block:
+                        res = run_performance_test(exe, arg_val, build_dir=build_dir)
+                        log_entry = {
+                            "schema_version": 2,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "run_id": run_id,
+                            "group": app_group,
+                            "iteration": iter_idx + 1,
+                            **res,
+                        }
+                        perf_log.write(json.dumps(log_entry, ensure_ascii=False) + "\n")
 
-            df_plot_pps = df_plot.sort_values('PPS_System (pkt)', ascending=True)
-            ax2.barh(df_plot_pps['Mechanizm'], df_plot_pps['PPS_System (pkt)'], color='#2ecc71')
-            ax2.set_title('PPS_System (Production Protection Score)\nEfektywność w profilu produkcyjnym (3 klasy ataków)', fontsize=11, fontweight='bold')
-            ax2.set_xlabel('Wskaźnik PPS_System (pkt)', fontsize=10)
-            for i, v in enumerate(df_plot_pps['PPS_System (pkt)']):
-                ax2.text(v + 1, i, f"{v:.1f}", va='center', fontweight='bold', fontsize=9)
-            ax2.set_xlim(0, max(df_plot_pps['PPS_System (pkt)'].max() * 1.18, 10))
+                        if res.get("Unsupported"):
+                            unsupported_exes.add(exe)
+                            had_validation_issues = True
+                            print(f"     [POMINIETO] {exe}: brak wsparcia sprzetowego w tym srodowisku")
+                            continue
 
-            fig.tight_layout()
-            fig.savefig("benchmark_fts_vs_pps.png", dpi=300)
-            plt.close(fig)
+                        if res.get("Error"):
+                            had_validation_issues = True
+                            print(f"     [BLAD] {exe} (iteracja {iter_idx + 1}): kod={res.get('ReturnCode')}")
+                            continue
 
-            # Wykres 2: Front Pareto (Koszt Chmurowy C_cloud vs Pełnosystemowa Skuteczność Produkcyjna S_sys_prod)
-            fig, ax = plt.subplots(figsize=(11, 7))
-            x_vals = df_plot['C_cloud (mnoznik)']
-            y_vals = df_plot['S_sys_prod (%)']
-            ax.scatter(x_vals, y_vals, s=140, c='#e74c3c', edgecolors='black', zorder=4)
-            for _, r in df_plot.iterrows():
-                ax.annotate(r['Mechanizm'], (r['C_cloud (mnoznik)'], r['S_sys_prod (%)']),
-                            xytext=(7, 5), textcoords='offset points', fontsize=10, fontweight='bold')
-            ax.set_xscale('log')
-            ax.set_xlabel('Mnożnik Kosztu Chmurowego C_cloud (skala log, 1.0 = baseline)', fontsize=11, fontweight='bold')
-            ax.set_ylabel('Pełnosystemowa Skuteczność Produkcyjna S_sys_prod (%)', fontsize=11, fontweight='bold')
-            ax.set_title('Przestrzeń kompromisu: Koszt Chmurowy (vCPU + RAM GB-s) vs Pełne Pokrycie (3 klasy)', fontsize=13, fontweight='bold')
-            ax.set_ylim(-5, 110)
-            ax.grid(True, which="both", linestyle='--', alpha=0.5)
-            fig.tight_layout()
-            fig.savefig("benchmark_pareto_cloud.png", dpi=300)
-            plt.close(fig)
+                        row_clean = {
+                            "Grupa": app_group,
+                            "Wariant": exe,
+                            "Iteracja": iter_idx + 1,
+                            "Czas Wewnętrzny (s)": res["Czas Wewnętrzny (s)"],
+                            "Czas Przetwarzania (s)": res["Czas Przetwarzania (s)"],
+                            "Czas Alokacji (s)": res["Czas Alokacji (s)"],
+                            "Czas Sprzatania (s)": res["Czas Sprzatania (s)"],
+                            "RAM (KB)": res["RAM (KB)"],
+                        }
+                        perf_rows.append(row_clean)
 
-    # ==================================================================
-    # PODSUMOWANIE KOŃCOWE
-    # ==================================================================
-    print(f"\n{'=' * 70}")
-    print(f"   ZAKOŃCZONO WSZYSTKIE TESTY")
-    print(f"{'=' * 70}")
-    expected_files = [
-        ("benchmark_environment.json",         "Metadane środowiska i kompilatora"),
-        ("benchmark_binary_size.csv",          "Rozmiary binarek i sekcji .text"),
-        ("benchmark_performance_data.csv",     "Surowe dane wydajnościowe (wszystkie iteracje)"),
-        ("benchmark_summary.csv",              "Podsumowanie statystyczne wydajności (z narzutem vs LTO)"),
-        ("benchmark_trials_log.csv",           "Audytowalny log każdej pojedynczej próby ataku"),
-        ("benchmark_efficacy_data.csv",        "Zbiorcze wyniki prób skuteczności ataków"),
-        ("benchmark_efficacy_matrix.csv",      "Macierz skuteczności (mechanizm × atak)"),
-        ("benchmark_efficacy_per_mechanism.csv","Rzeczywista skuteczność per mechanizm z 95% CI"),
-        ("benchmark_efficacy_per_class.csv",   "Skuteczność per klasa ataku"),
-        ("benchmark_methodology_scores.csv",   "Punktacja i koszt heurystyczny (FTS, PPS, C_cloud)"),
-        ("benchmark_cost_efficiency.csv",      "Ujednolicona efektywność kosztowa i ranking"),
-        ("benchmark_sensitivity_analysis.csv", "Analiza wrażliwości wag modelu kosztu i metryk"),
-    ]
-    for fname, desc in expected_files:
-        marker = "✓" if os.path.exists(fname) else "✗"
-        print(f"    {marker} {fname:47s} {desc}")
+        if perf_rows:
+            _write_csv(out_dir / "benchmark_performance_data.csv", perf_rows)
+            perf_summary_rows = performance_summary(perf_rows, binary_metrics, expected_runs=runs_count)
+            _write_csv(out_dir / "benchmark_summary.csv", perf_summary_rows)
 
-    png_files = sorted([f for f in os.listdir('.') if f.endswith('.png') and f.startswith('benchmark_')])
-    print(f"\n  Wygenerowane wykresy ({len(png_files)} plików):")
-    for f in png_files:
-        print(f"    ✓ {f:47s} Wykres PNG")
+            if any(not r["Kompletne"] for r in perf_summary_rows):
+                had_validation_issues = True
+
+            try:
+                w_cpu_mc, w_ram_mc = average_multicloud_weights()
+                cost_rows = compute_costs(
+                    perf_summary_rows,
+                    cpu_weight=w_cpu_mc,
+                    mem_weight=w_ram_mc,
+                )
+                _write_csv(out_dir / "benchmark_costs_per_app.csv", cost_rows)
+                _write_csv(out_dir / "benchmark_costs_aggregated.csv", aggregate_costs(cost_rows))
+            except ValueError as exc:
+                had_validation_issues = True
+                print(f"  [OSTRZEZENIE] Pominieto model kosztu z powodu niepelnych danych bazowych: {exc}")
+        else:
+            had_validation_issues = True
+
+    # Faza 3: pomiary skuteczności detekcji ataków
+    efficacy_rows = []
+    if not args.perf_only and efficacy_apps:
+        print("\n[+] Faza skutecznosci detekcji atakow...")
+        for atk_name, (executables, arg_val) in efficacy_apps.items():
+            print(f"  -> Scenariusz: {atk_name}")
+            exec_order = list(executables)
+            if args.shuffle:
+                rng.shuffle(exec_order)
+
+            for exe in exec_order:
+                res = run_efficacy_test(
+                    exe,
+                    arg_val,
+                    trials=trials_count,
+                    log_dir=out_dir,
+                    build_dir=build_dir,
+                    run_id=run_id,
+                    trap_evidence=trap_evidence,
+                )
+                mech = extract_mechanism(exe)
+                ci_low, ci_high = wilson_score_interval(res["Wykryte_Proby"], res["Liczba_Prob"])
+                res["Atak"] = atk_name
+                res["Mechanizm"] = mech
+                res["Klasa ataku"] = attack_classes.get(atk_name, "Inna")
+                res["CI_95_Dolna (%)"] = ci_low
+                res["CI_95_Gorna (%)"] = ci_high
+                efficacy_rows.append(res)
+
+                if res["Proby_Niewazne"] > 0 or res["Liczba_Prob"] == 0:
+                    had_validation_issues = True
+
+                if res["Liczba_Prob"] == 0:
+                    tag = "N/A (srodowisko)"
+                elif res["Wykryte_Proby"] == res["Liczba_Prob"]:
+                    tag = "WYKRYTO"
+                elif res["Wykryte_Proby"] == 0:
+                    tag = "BRAK DETEKCJI"
+                else:
+                    tag = "CZESCIOWO"
+                print(f"     [{exe:42s}] {tag:18s} {res['Status']}")
+
+        if efficacy_rows:
+            eff_fields = [
+                "Atak",
+                "Klasa ataku",
+                "Wariant",
+                "Mechanizm",
+                "Status",
+                "Zablokowano",
+                "Skutecznosc_Procent",
+                "Prewencja_Procent",
+                "Wykryte_Proby",
+                "Zablokowane_Proby",
+                "Skutki_Proby",
+                "Prewencja_Potwierdzona_Proby",
+                "Liczba_Prob",
+                "Proby_Niewazne",
+                "CI_95_Dolna (%)",
+                "CI_95_Gorna (%)",
+                "Sanitizer",
+                "Sygnal",
+                "PC",
+                "ReturnCode",
+            ]
+            _write_csv(out_dir / "benchmark_efficacy_data.csv", efficacy_rows, fieldnames=eff_fields)
+
+            # Macierz skuteczności (mechanizm x scenariusz) z pustymi komórkami dla N/A
+            mechs = sorted(
+                {r["Mechanizm"] for r in efficacy_rows if r["Mechanizm"] not in ("base", "lto")},
+                key=variant_sort_key,
+            )
+            atks = list(efficacy_apps.keys())
+            matrix_rows = []
+            for m in mechs:
+                m_row = {"Mechanizm": m}
+                for a in atks:
+                    found = next(
+                        (r for r in efficacy_rows if r["Mechanizm"] == m and r["Atak"] == a),
+                        None,
+                    )
+                    if found and found["Skutecznosc_Procent"] is not None:
+                        m_row[a] = (
+                            0.0
+                            if is_foreign_glibc_detection(found)
+                            else round(found["Skutecznosc_Procent"], 1)
+                        )
+                    else:
+                        m_row[a] = None
+                matrix_rows.append(m_row)
+            if matrix_rows:
+                _write_csv(
+                    out_dir / "benchmark_efficacy_matrix.csv",
+                    matrix_rows,
+                    fieldnames=["Mechanizm", *atks],
+                )
+
+    # Faza 4: zestawienie diagnostyczne (FTS, PPS, analiza wrażliwości)
+    if efficacy_rows:
+        score_rows = make_scores(efficacy_rows, cost_rows, attack_classes)
+        if score_rows:
+            _write_csv(out_dir / "benchmark_methodology_scores.csv", score_rows)
+            _write_csv(out_dir / "benchmark_cost_efficiency.csv", score_rows)
+
+            if cost_rows:
+                sens_rows = sensitivity_analysis(
+                    cost_rows,
+                    score_rows,
+                    score_field="Detekcja_testowane_scenariusze (%)",
+                )
+                if sens_rows:
+                    _write_csv(out_dir / "benchmark_sensitivity_analysis.csv", sens_rows)
+
+        system_scan = None
+        if not args.efficacy_only:
+            print("\n[+] Audyt zabezpieczen prawdziwych programow na tej maszynie (/usr/bin, /usr/lib)...")
+            system_scan = scan_system_elf_binaries(max_binaries=300)
+            (out_dir / "benchmark_system_packages_scan.json").write_text(
+                json.dumps(system_scan, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            scan_rows = [
+                {
+                    "Cecha_ELF": feat,
+                    "Liczba_Pakietow": system_scan["counts"][feat],
+                    "Wszystkie_Zbadane_ELF": system_scan["scanned_elf_count"],
+                    "Udzial_w_Systemie (%)": system_scan["percentages"][feat],
+                    "Architektura_Systemu": system_scan["dominant_elf_arch"],
+                }
+                for feat in system_scan["counts"]
+            ]
+            _write_csv(out_dir / "benchmark_system_packages_scan.csv", scan_rows)
+            if system_scan.get("flagship_binaries"):
+                _write_csv(
+                    out_dir / "benchmark_cloud_flagship_binaries.csv",
+                    system_scan["flagship_binaries"],
+                )
+
+        _write_csv(out_dir / "benchmark_company_adoption_matrix.csv", list(COMPANY_ADOPTION_MATRIX))
+
+        author_rows = compute_author_metrics(
+            efficacy_rows,
+            perf_summary_rows,
+            binary_metrics=binary_metrics,
+            attack_classes=attack_classes,
+            system_scan=system_scan,
+        )
+        if author_rows:
+            public_author_fields = [k for k in author_rows[0].keys() if not k.startswith("_")]
+            _write_csv(out_dir / "benchmark_author_metrics.csv", author_rows, fieldnames=public_author_fields)
+
+            print("\n[+] Zestawienie wszystkich autorskich metryk (Chmura / Produkty Big Tech / Testy i Fuzzing):")
+            for r_woc in author_rows:
+                woc_s = f"#{r_woc['Miejsce_WOC']} ({r_woc['WOC_Chmura (pkt)']:.2f})" if r_woc.get("WOC_Chmura (pkt)") is not None else "N/A"
+                pps_s = f"#{r_woc['Miejsce_PPS_Produkt']} ({r_woc['PPS_Produkt (pkt)']:.2f})" if r_woc.get("PPS_Produkt (pkt)") is not None else "N/A"
+                fti_s = f"#{r_woc['Miejsce_FTI_Testy']} ({r_woc['FTI_Testy_Fuzzing (pkt)']:.2f})" if r_woc.get("FTI_Testy_Fuzzing (pkt)") is not None else "N/A"
+                print(
+                    f"    {r_woc['Mechanizm']:32s} | WOC_Chmura: {woc_s:12s} | "
+                    f"PPS_Produkt: {pps_s:12s} | FTI_Testy: {fti_s:12s}"
+                )
+
+            val_checks, abl_rows = validate_metrics_against_practice(author_rows, system_scan=system_scan)
+            if val_checks:
+                _write_csv(out_dir / "benchmark_metrics_validation.csv", val_checks)
+                print("\n[+] Potwierdzenie zasadnosci wszystkich metryk danymi z praktyki:")
+                for chk in val_checks:
+                    print(f"  * [{chk['Metryka']}] {chk['Wniosek']}")
+            if abl_rows:
+                _write_csv(out_dir / "benchmark_metrics_ablation.csv", abl_rows)
+
+            cross_rows = compute_cross_validation_matrix(author_rows)
+            if cross_rows:
+                _write_csv(out_dir / "benchmark_cross_validation_matrix.csv", cross_rows)
+
+    plot_results(out_dir)
+
+    print("\n" + "=" * 72)
+    if had_validation_issues:
+        print(f"  Zakonczono z uwagami walidacyjnymi (kod 3). Wyniki zapisano w: {out_dir}")
+        print("  (Kod 3 jest normalny np. w chmurze bez MTE, gdzie warianty MTE dostaja status N/A).")
+        print("=" * 72)
+        return 3
+
+    print(f"  Zakonczono pomyslnie (kod 0). Wszystkie wyniki sa w: {out_dir}")
+    print("=" * 72)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

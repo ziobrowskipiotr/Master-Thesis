@@ -1,55 +1,56 @@
-# Azure ARM64 (Microsoft Cobalt 100) — Środowisko Badawcze
+# Azure ARM64 (Microsoft Cobalt) - środowisko pomiarowe
 
-Ten moduł Terraforma uruchamia maszynę wirtualną **ARM64** w chmurze Microsoft Azure z procesorem **Microsoft Cobalt 100** (architektura **ARMv9-A / Neoverse-N2**).
+Ta konfiguracja Terraform uruchamia maszynę wirtualną **ARM64** w chmurze Microsoft Azure z procesorem z rodziny **Microsoft Cobalt** (**ARMv9-A**: domyślnie `Standard_D2ps_v6` na rdzeniach Neoverse-N2 Cobalt 100 lub opcjonalnie `Standard_D2ps_v7` na Cobalt 200).
 
-## 🚀 Uruchomienie krok po kroku
+Parametry domyślnej maszyny:
+- **2 vCPU** oraz **8 GB RAM** w regionie `swedencentral`
+- Sprzętowe wsparcie dla **PAC** (`paca`, `pacg`), **BTI** (`bti`) oraz **TBI** (dla `HWASan` i `Scudo`)
+- Brak ekspozycji flagi `mte` dla maszyn wirtualnych gości (warianty MTE otrzymają w wynikach status `N/A`)
+- Wbudowany wyłącznik bezpieczeństwa gaszący maszynę o 21:00
 
-### 1. Logowanie do konta Azure (jednorazowo przed pracą)
+## Instrukcja krok po kroku
+
+### 1. Logowanie do Azure CLI
 ```bash
 az login
 ```
 
-### 2. Inicjalizacja i uruchomienie maszyny
-Przejdź do tego katalogu:
+### 2. Postawienie maszyny przez Terraform
 ```bash
 cd infra/azure
 terraform init
 terraform apply -auto-approve
 ```
+*(Jeśli masz odblokowany limit na nowszą serię v7, możesz dodać `-var="vm_size=Standard_D2ps_v7"`).*
 
-Terraform w około 60-90 sekund:
-1. Utworzy bezpieczną grupę zasobów i sieć.
-2. Wygeneruje lokalny klucz SSH `id_cobalt_rsa`.
-3. Uruchomi maszynę **`Standard_D2ps_v6`** (Cobalt 100, 2 vCPU, 8 GB RAM) w regionie `swedencentral`.
-4. Przekaże skrypt `cloud-init`, który sam zainstaluje `clang`, `cmake`, `lld` i sklonuje Twoje repozytorium do `/home/piotr/Master-Thesis`.
-
-### 3. Weryfikacja flag procesora (MTE / PAC / BTI)
-Po zakończeniu `terraform apply` wyświetli się gotowe polecenie do weryfikacji flag CPU. Możesz je uruchomić od razu:
+### 3. Sprawdzenie flag procesora i zakończenia instalacji pakietów
 ```bash
-ssh -i id_cobalt_rsa -o StrictHostKeyChecking=no piotr@<PUBLIC_IP> "lscpu && grep -E '(mte|paca|pacg|bti)' /proc/cpuinfo"
+ssh -i id_cobalt_rsa -o StrictHostKeyChecking=no piotr@<PUBLIC_IP> "cloud-init status --wait && lscpu && grep -E '(mte|paca|pacg|bti)' /proc/cpuinfo"
 ```
 
-### 4. Połączenie przez SSH i uruchomienie pomiarów
+### 4. Uruchomienie pomiarów
+Zaloguj się przez SSH:
 ```bash
 ssh -i id_cobalt_rsa -o StrictHostKeyChecking=no piotr@<PUBLIC_IP>
 ```
-Wewnątrz maszyny:
+A następnie na maszynie:
 ```bash
 cd ~/Master-Thesis
-# Uruchomienie badań (dane zapiszą się w results/azure_cobalt100):
-python3 scripts/run_benchmarks.py --profile thesis --output-dir results/azure_cobalt100
+git pull
+python3 scripts/generate_datasets.py --force
+python3 scripts/run_benchmarks.py --profile thesis --shuffle --seed 42 \
+  --environment-note "Azure Cobalt ARM64 (2 vCPU, 8 GB RAM)" \
+  --output-dir results/azure_cobalt
 ```
 
 ### 5. Pobranie wyników na laptopa
-Z poziomu Twojego laptopa:
 ```bash
-scp -i infra/azure/id_cobalt_rsa -r piotr@<PUBLIC_IP>:/home/piotr/Master-Thesis/results/azure_cobalt100 ./results/
+mkdir -p results
+scp -i infra/azure/id_cobalt_rsa -r piotr@<PUBLIC_IP>:/home/piotr/Master-Thesis/results/azure_cobalt ./results/
 ```
 
-### 6. Zgaszenie maszyny (Kluczowy krok finansowy!)
-Gdy skończysz testy i pobierzesz pliki z wynikami:
+### 6. Usunięcie maszyny po zakończeniu pracy
 ```bash
+cd infra/azure
 terraform destroy -auto-approve
 ```
-To jedno polecenie całkowicie usuwa maszynę, dysk i adres IP.
-

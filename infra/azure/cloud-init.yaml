@@ -2,11 +2,13 @@
 package_update: true
 package_upgrade: false
 
+# Pakiety do budowania projektu w C/C++ oraz generowania tabel i wykresów
 packages:
   - build-essential
   - clang
   - llvm
   - lld
+  - ccache
   - cmake
   - ninja-build
   - time
@@ -14,11 +16,14 @@ packages:
   - binutils
   - python3
   - python3-pip
+  - python3-numpy
   - python3-pandas
   - python3-matplotlib
   - python3-seaborn
 
+# Klonujemy projekt i od razu tworzymy pliki danych wejściowych
 runcmd:
-  - echo "Cobalt 100 ARM64 VM gotowa do badan!" > /etc/motd
+  - echo "Maszyna Azure Cobalt ARM64 jest gotowa do pomiarow!" > /etc/motd
   - git clone https://github.com/ziobrowskipiotr/Master-Thesis.git /home/piotr/Master-Thesis || true
   - chown -R piotr:piotr /home/piotr/Master-Thesis || true
+  - su - piotr -c "cd /home/piotr/Master-Thesis && python3 scripts/generate_datasets.py --force" || true

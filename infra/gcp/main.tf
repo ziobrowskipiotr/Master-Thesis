@@ -1,4 +1,4 @@
-# Konfiguracja providera Google Cloud dla Terraform
+# Konfiguracja Terraform dla Google Cloud Platform (procesory Google Axion ARM64)
 terraform {
   required_version = ">= 1.5.0"
   required_providers {
@@ -23,7 +23,7 @@ provider "google" {
   zone    = var.zone
 }
 
-# 1. Sieć VPC i podsieć
+# Dedykowana sieć VPC i podsieć
 resource "google_compute_network" "vpc" {
   name                    = "vpc-thesis-arm64"
   auto_create_subnetworks = false
@@ -36,7 +36,7 @@ resource "google_compute_subnetwork" "subnet" {
   network       = google_compute_network.vpc.id
 }
 
-# 2. Reguła Firewall (dostęp SSH z zewnątrz)
+# Reguła firewall wpuszczająca ruch SSH z zewnątrz
 resource "google_compute_firewall" "allow_ssh" {
   name    = "fw-thesis-allow-ssh"
   network = google_compute_network.vpc.name
@@ -50,7 +50,7 @@ resource "google_compute_firewall" "allow_ssh" {
   target_tags   = ["ssh-allowed"]
 }
 
-# 3. Automatyczne wygenerowanie pary kluczy SSH
+# Automatyczne wygenerowanie klucza SSH na dysku lokalnym
 resource "tls_private_key" "ssh_key" {
   algorithm = "RSA"
   rsa_bits  = 4096
@@ -62,7 +62,7 @@ resource "local_file" "private_key" {
   file_permission = "0600"
 }
 
-# 4. Maszyna wirtualna ARM64 w GCP
+# Maszyna wirtualna ARM64 (Google Axion)
 resource "google_compute_instance" "vm" {
   name         = "vm-thesis-arm64-gcp"
   machine_type = var.machine_type
@@ -72,7 +72,7 @@ resource "google_compute_instance" "vm" {
 
   boot_disk {
     initialize_params {
-      # Ubuntu 24.04 LTS Noble dla architektury ARM64
+      # Oficjalny obraz Ubuntu 24.04 LTS dla architektury ARM64
       image = "ubuntu-os-cloud/ubuntu-2404-lts-arm64"
       size  = var.boot_disk_size_gb
       type  = var.boot_disk_type
@@ -84,7 +84,7 @@ resource "google_compute_instance" "vm" {
     subnetwork = google_compute_subnetwork.subnet.id
 
     access_config {
-      # Pusty blok access_config przydziela publiczny adres IP
+      # Pusty blok przydziela zewnętrzny adres IPv4
     }
   }
 

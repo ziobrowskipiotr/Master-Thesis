@@ -1,49 +1,55 @@
-# Google Cloud ARM64 (Google Axion C4A) — Środowisko Badawcze
+# Google Cloud ARM64 (Google Axion) - środowisko pomiarowe
 
-Ten moduł Terraforma uruchamia najnowocześniejszą maszynę wirtualną **ARMv9-A** w chmurze Google Cloud Platform (GCP) opartą na procesorze **Google Axion** (architektura **ARMv9.2-A / Neoverse-V2**).
+Ta konfiguracja Terraform uruchamia maszynę wirtualną **ARMv9-A** w chmurze Google Cloud Platform (GCP) z rodziny **Google Axion** (`n4a-standard-2` na rdzeniach Neoverse-N3 lub `c4a-standard-2` na rdzeniach Neoverse-V2).
 
-Posiada ona sprzętowe wsparcie dla mechanizmów bezpieczeństwa ARMv9: **PAC, BTI oraz MTE** (odpowiednik Azure Cobalt 100).
+Parametry domyślnej maszyny:
+- **2 vCPU** oraz **8 GB RAM** (DDR5, dysk `hyperdisk-balanced`) w strefie `europe-west4-b`
+- Sprzętowe wsparcie dla **PAC** (`paca`, `pacg`), **BTI** (`bti`) oraz **TBI** (dla `HWASan` i `Scudo`)
+- Podobnie jak w AWS i Azure, hypervisor GCP nie udostępnia flagi `mte` maszynom wirtualnym gości (warianty MTE otrzymają w wynikach status `N/A`)
 
----
+## Instrukcja krok po kroku
 
-## 🚀 Uruchomienie krok po kroku
+### 1. Logowanie do Google Cloud
+```bash
+gcloud auth application-default login
+```
 
-### 1. Inicjalizacja i uruchomienie maszyny
-Przejdź do tego katalogu:
+### 2. Uruchomienie maszyny
 ```bash
 cd infra/gcp
-terraform apply -auto-approve
+terraform init
+terraform apply -auto-approve -var="project_id=TWOJ_PROJECT_ID"
 ```
+*(Aby użyć serii C4A zamiast N4A, dodaj `-var="machine_type=c4a-standard-2"`).*
 
-Terraform w około 60-90 sekund:
-1. Skonfiguruje dedykowaną sieć i firewall (SSH).
-2. Wygeneruje bezpieczny klucz SSH `id_gcp_rsa`.
-3. Uruchomi instancję **Google Axion `c4a-standard-4`** (4 vCPU, 16 GB DDR5 RAM, Hyperdisk Balanced) w strefie `europe-west4-b` (Holandia).
-4. Przekaże skrypt `cloud-init`, który zainstaluje `clang`, `lld`, `cmake` i sklonuje Twoje repozytorium do `/home/piotr/Master-Thesis`.
-
-### 2. Weryfikacja flag procesora (MTE / PAC / BTI)
-Po zakończeniu wdrożenia Terraform wyświetli gotowe polecenie:
+### 3. Sprawdzenie flag procesora i zakończenia instalacji pakietów
 ```bash
-ssh -i id_gcp_rsa -o StrictHostKeyChecking=no piotr@<PUBLIC_IP> "lscpu && grep -E '(mte|paca|pacg|bti)' /proc/cpuinfo"
+ssh -i id_gcp_rsa -o StrictHostKeyChecking=no piotr@<PUBLIC_IP> "cloud-init status --wait && lscpu && grep -E '(mte|paca|pacg|bti)' /proc/cpuinfo"
 ```
 
-### 3. Połączenie przez SSH i uruchomienie pomiarów
+### 4. Uruchomienie pomiarów
+Zaloguj się przez SSH:
 ```bash
 ssh -i id_gcp_rsa -o StrictHostKeyChecking=no piotr@<PUBLIC_IP>
 ```
-Wewnątrz maszyny:
+A następnie wewnątrz maszyny:
 ```bash
 cd ~/Master-Thesis
-python3 scripts/run_benchmarks.py --profile thesis --output-dir results/gcp_axion_c4a
+git pull
+python3 scripts/generate_datasets.py --force
+python3 scripts/run_benchmarks.py --profile thesis --shuffle --seed 42 \
+  --environment-note "GCP Axion ARM64 (2 vCPU, 8 GB RAM)" \
+  --output-dir results/gcp_axion
 ```
 
-### 4. Pobranie wyników na laptopa
-Z poziomu Twojego laptopa:
+### 5. Pobranie wyników na laptopa
 ```bash
-scp -i infra/gcp/id_gcp_rsa -r piotr@<PUBLIC_IP>:/home/piotr/Master-Thesis/results/gcp_axion_c4a ./results/
+mkdir -p results
+scp -i infra/gcp/id_gcp_rsa -r piotr@<PUBLIC_IP>:/home/piotr/Master-Thesis/results/gcp_axion ./results/
 ```
 
-### 5. Zgaszenie maszyny (Koszty!)
+### 6. Usunięcie maszyny po zakończeniu pracy
 ```bash
-terraform destroy -auto-approve
+cd infra/gcp
+terraform destroy -auto-approve -var="project_id=TWOJ_PROJECT_ID"
 ```

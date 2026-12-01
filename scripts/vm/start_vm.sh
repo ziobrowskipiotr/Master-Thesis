@@ -17,22 +17,21 @@ if [ ! -f "$EFI_BIOS" ]; then
     elif [ -f "/usr/share/AAVMF/AAVMF_CODE.fd" ]; then
         EFI_BIOS="/usr/share/AAVMF/AAVMF_CODE.fd"
     else
-        echo "[!] Błąd: Brak pliku QEMU_EFI.fd. Zainstaluj pakiet edk2-aarch64."
+        echo "[!] Blad: brak pliku QEMU_EFI.fd. Zainstaluj pakiet edk2-aarch64."
         exit 1
     fi
 fi
 
 echo "================================================================="
-echo "   URUCHAMIANIE MASZYNY WIRTUALNEJ ARM64 (QEMU)"
-echo "   - Architektura: AArch64 (ARMv8.5-A+ / ARMv9)"
-echo "   - Sprzętowe MTE (Memory Tagging): WŁĄCZONE (mte=on)"
-echo "   - Sprzętowe PAC i BTI: WŁĄCZONE (-cpu max)"
-echo "   - Port SSH forwardowany: localhost:2222"
-echo "   - Katalog repozytorium podmontowany pod montażem: thesis"
-echo "   - Logowanie: użytkownik 'piotr', hasło 'thesis'"
-echo "   - Wyjście z konsoli QEMU: wciśnij Ctrl+A, a potem X"
+echo "  URUCHAMIANIE MASZYNY WIRTUALNEJ ARM64 (QEMU)"
+echo "  * Architektura: AArch64 (-cpu max: PAC + BTI + MTE)"
+echo "  * Tagowanie pamieci MTE: WLACZONE (mte=on)"
+echo "  * Przekierowanie SSH: localhost:2222 -> gosc:22"
+echo "  * Dane logowania: uzytkownik 'piotr', haslo 'thesis'"
+echo "  * Wyjscie z konsoli QEMU: nacisnij Ctrl+A, a potem X"
 echo "================================================================="
 
+# Uruchamiamy emulację pełnego systemu AArch64 z zamontowanym katalogiem projektu
 qemu-system-aarch64 \
     -M virt,mte=on,gic-version=3 \
     -cpu max \

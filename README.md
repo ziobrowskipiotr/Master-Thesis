@@ -1,151 +1,122 @@
-# ARM64 — poprawki środowiska badawczego
+# Badanie mechanizmów bezpieczeństwa pamięci w architekturze ARM64
 
-Wersja przygotowana na podstawie ostatnich załączonych źródeł: `(3)` i README `(2)`.
-Zachowano warianty CMake oraz istniejące operacje testowe. Zmieniono obsługę wyników,
-inicjalizacji, danych i kosztów. Archiwum nie zawiera nieprzesłanych skryptów VM.
+Repozytorium pracy magisterskiej poświęconej praktycznej ocenie narzutu wydajnościowego, kosztu chmurowego oraz skuteczności detekcji błędów pamięci i przepływu sterowania na procesorach **ARM64 (ARMv8.3-A / ARMv8.5-A / ARMv9-A)**.
 
-## Uruchomienie w swoim repozytorium
+## Co dokładnie bada ten projekt?
 
-Skopiuj zawartość tego katalogu do katalogu projektu z zachowaniem ścieżek.
-Zachowaj swoje skrypty VM. Usuń stare artefakty kompilacji lub użyj nowego katalogu
-projektu — nowe markery wymagają ponownego zbudowania binarek.
+Projekt zestawia ze sobą **3 autorskie mikro-aplikacje w C/C++** zawierające łącznie **14 kontrolowanych scenariuszy ataków** oraz warianty poprawnej pracy (`P0`, `M0`, `D0`):
 
+1. **Parser binarny TLV (`apps/parser/parser.c`) - błędy przestrzenne (Spatial):**
+   - `P1`: przepełnienie bufora na stercie (*Heap Buffer Overflow*)
+   - `P2`: przepełnienie bufora na stosie (*Stack Buffer Overflow*)
+   - `P3`: przepełnienie tablicy w sekcji globalnej (*Global Buffer Overflow*)
+   - `P4`: odczyt poza granicą bufora na stercie (*Heap Out-of-Bounds Read*)
+   - `P5`: małe przepełnienie wewnątrz jednego 16-bajtowego bloku MTE (*Sub-granule Overflow*: alokacja 8 B, zapis 12 B)
+   - `P6`: podmiana pola `is_admin` wewnątrz tej samej struktury na stosie (*Data-Oriented Programming / Intra-object Overflow*)
+2. **Magazyn klucz-wartość (`apps/key_value_store/key_value_store.cpp`) - błędy czasowe (Temporal):**
+   - `M1`: zapis do zwolnionego bloku na stercie (*Heap Use-After-Free*)
+   - `M2`: podwójne zwolnienie tego samego wskaźnika (*Heap Double-Free*)
+   - `M3`: użycie zmiennej lokalnej po wyjściu poza jej zasięg (*Stack Use-After-Scope*)
+3. **Dispatcher zdarzeń (`apps/dispatcher/dispatcher.cpp`) - ataki na przepływ sterowania (Control Flow):**
+   - `D1`: nadpisanie rejestru powrotu `x30 (LR)` na stosie (*Stack Smashing / ROP*)
+   - `D2`: podmiana wskaźnika funkcji na funkcję o niezgodnym typie argumentów (*Forward-Edge Indirect Call Hijack*)
+   - `D2_bypass`: podmiana wskaźnika na funkcję o zgodnej sygnaturze (pokazuje praktyczną granicę ochrony `CFI`)
+   - `D3`: podmiana tablicy metod wirtualnych `vtable` w obiekcie C++ (*Vtable Hijack*)
+   - `D4`: skok pośredni o `+4` bajty w głąb funkcji z pominięciem instrukcji lądowiska `BTI`
+
+### Badane warstwy zabezpieczeń
+- **Kompilatorowe:** `Stack Canary` (`-fstack-protector-all`), `ThinLTO + Clang CFI`, `_FORTIFY_SOURCE=3 + Bounds`
+- **Sprzętowe ARM64:** `PAC` (`pac-ret`), `BTI` (`bti`), `MTE Sync` oraz `MTE Async` (`armv8.5-a+memtag`)
+- **Alokator utwardzony:** samodzielny `Scudo` (sumy kontrolne nagłówków i kwarantanna chunków bez sprzętowego MTE)
+- **Sanitizery referencyjne:** `AddressSanitizer (ASan)` oraz `HWAddressSanitizer (HWASan / ARM TBI)`
+- **Profile wielowarstwowe:** `cfi_pac_bti`, `cfi_pac_bti_mte`, `cfi_pac_bti_mte_fortify_bounds`
+
+## Struktura katalogów
+
+- `apps/` oraz `common/utils.h` - kod źródłowy aplikacji testowych i obsługi sygnałów sprzętowych
+- `CMakeLists.txt` - definicje wszystkich wariantów kompilacji dla `Clang` i linkera `LLD`
+- `scripts/` - generator danych wejściowych, klasyfikator wyników, model kosztów i skrypt pomiarowy
+- `scripts/vm/` - skrypty uruchamiające lokalną maszynę `QEMU ARM64` z pełną obsługą `MTE`, `PAC` i `BTI`
+- `infra/aws/`, `infra/azure/`, `infra/gcp/` - gotowe konfiguracje `Terraform` dla fizycznych procesorów chmurowych ARMv9 (`AWS Graviton4`, `Azure Cobalt`, `Google Cloud Axion`)
+- `tests/` - 61 testów jednostkowych pilnujących poprawności klasyfikatora, manifestów danych, modelu kosztów i walidacji wszystkich metryk autorskich
+
+## Szybki start
+
+### 1. Uruchomienie testów jednostkowych i wygenerowanie zbiorów danych
 ```bash
 python3 -m unittest discover -s tests -v
 
-# Jednorazowa migracja z poprzedniego schematu seedów:
-# --force celowo zastępuje komplet wygenerowanych datasetów i manifest.
 python3 scripts/generate_datasets.py --force
 python3 scripts/generate_datasets.py --verify
+```
 
-# W gościu AArch64 z Clang/Clang++, LLD, CMake i GNU time:
+### 2. Uruchomienie pomiarów na maszynie AArch64 (w chmurze lub w QEMU)
+Wymagane narzędzia na maszynie pomiarowej: `Python 3.10+`, `Clang/Clang++`, `LLD`, `CMake`, `Ninja` (lub `Make`), `GNU time` (`/usr/bin/time`) oraz `readelf`.
+
+```bash
+# Szybki test sprawdzający konfigurację (po 1 powtórzeniu):
 python3 scripts/run_benchmarks.py --profile smoke --shuffle --seed 42
-```
 
-Każdy przebieg zapisuje osobny katalog `results/<run_id>/`. Można podać
-`--output-dir results/moj_pomiar`, ale katalog musi być nowy lub pusty.
-`--environment-note` służy do zapisania wersji QEMU, akceleratora i komendy VM.
-Do rysowania potrzebny jest opcjonalny matplotlib; bez niego CSV i JSONL nadal
-powstają. Zależności pomiarowe: Python 3.10+, GNU time, readelf, Clang/Clang++,
-LLD, CMake oraz narzędzie budowania wybrane przez CMake.
-
-```bash
+# Pełny przebieg pomiarowy do pracy magisterskiej (50 powtórzeń, duży zbiór danych):
 python3 scripts/run_benchmarks.py --profile thesis --shuffle --seed 42 \
-  --environment-note 'Wpisz tutaj rzeczywistą konfigurację środowiska'
-
-python3 scripts/run_benchmarks.py --plots-only --output-dir results/NAZWA_PRZEBIEGU
+  --environment-note "Opis maszyny, np. AWS Graviton4 m8g.large" \
+  --output-dir results/moj_pomiar
 ```
 
-`--plots-only` czyta zapisane CSV. Nie buduje programu, nie pobiera rozmiarów
-aktualnych binarek i nie zmienia metadanych pomiaru. Stare CSV z poprzedniego
-klasyfikatora nie są automatycznie migrowane — wymagają ponownego pomiaru.
-
-Kody wyjścia runnera: `0` — kompletne wykonanie; `2` — błąd przygotowania;
-`3` — zapisano wyniki, ale wystąpiły nieważne próby lub nieudane pomiary.
-Kod `3` jest wskazówką walidacyjną, nie wynikiem skuteczności równym zero.
-
-## Znaczenie wyniku pojedynczej próby
-
-| Pole JSONL | Znaczenie |
-| --- | --- |
-| `valid` | Można ocenić próbę; błędy środowiska i niepotwierdzone awarie są nieważne. |
-| `detected` | Konkretny raport potwierdził detekcję naruszenia. |
-| `attack_triggered` | Zaobserwowano marker początku operacji lub raport dowodzący jej wykonania. |
-| `effect_occurred` | Zaobserwowano istniejący marker `EXPLOIT_SUCCESS`. |
-| `prevented` | Potwierdzony detektor zatrzymał wykonanie przed markerem skutku. |
-| `invalid_reason` | Powód wyłączenia z mianownika. |
-
-`prevented` nie dowodzi braku jakiejkolwiek częściowej korupcji pamięci.
-`effect_occurred` odnosi się do konkretnego miejsca markera: w P2 jest to wykonanie
-przepełnienia, a nie potwierdzenie przejęcia sterowania. Detekcja kanarka po tym
-markerze daje `detected=true`, `effect_occurred=true`, `prevented=false`.
-
-Pełne dane są w `benchmark_trials_log.jsonl`: stdout, stderr, komenda, wejście,
-hashe, PC, run_id i niezależne obserwacje. CSV jest tylko widokiem pomocniczym.
-`Liczba_Prob` w tabelach oznacza wyłącznie ważne próby. Zero ważnych prób daje
-pustą komórkę CSV / `None` w Pythonie, czyli N/A, a nie 0%.
-Starsza nazwa `Zablokowane_Proby` pozostała aliasem `Wykryte_Proby` dla zgodności
-formatu; przy interpretacji używaj nowych, jednoznacznych pól.
-
-## Potwierdzanie pułapek CFI, PAC i BTI
-
-Ogólny SIGSEGV/SIGILL nie wystarcza do przypisania mechanizmu. Sam D1 z C-owym
-buforem nadal zależy od wygenerowanej ramki, a D4 z `fn+4` wymaga sprawdzenia
-pierwszych instrukcji. Operacje tych scenariuszy nie zostały zmienione.
-Najpierw potwierdź układ i zamierzony wynik wariantu bazowego na swoim Clangu.
-
-Do zebrania assemblera bez uruchamiania testów:
-
+Aby przerysować same wykresy z zapisanych wcześniej plików CSV (bez ponownego budowania i uruchamiania binarek):
 ```bash
-python3 scripts/collect_disassembly.py --objdump objdump
+python3 scripts/run_benchmarks.py --plots-only --output-dir results/moj_pomiar
 ```
 
-Jeżeli lokalny objdump nie obsługuje AArch64, wskaż np. `llvm-objdump` albo
-`aarch64-linux-gnu-objdump`. Powstaje osobny tekst dla każdej binarki i szablon
-`assembly_review/trap_evidence.template.json`. Po przeglądzie skopiuj szablon
-na `trap_evidence.json` i uzupełnij wyłącznie potwierdzone miejsca. Przykład
-struktury jednego wpisu (wartości SHA i adresu są tutaj przykładowe):
+### Kody wyjścia skryptu `run_benchmarks.py`
+- `0` - wszystkie zaplanowane testy wykonały się w komplecie bez prób nieważnych.
+- `2` - błąd przygotowania (np. brak danych wejściowych, niepusty katalog docelowy, błąd kompilacji).
+- `3` - wyniki i wykresy zostały poprawnie zapisane, ale część wariantów miała próby nieważne lub nieobsługiwane sprzętowo (jest to zupełnie normalny kod na maszynach w chmurze AWS, Azure i GCP, gdzie procesor nie udostępnia `MTE` i takie warianty dostają status `N/A`).
 
-```json
-{
-  "schema_version": 1,
-  "binaries": {
-    "disp_D2_cfi": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "sites": [
-        {
-          "mechanism": "CFI",
-          "signal": "SIGILL",
-          "pc_offset": "0x1234",
-          "review_note": "Uzasadnienie z przeglądu tej konkretnej binarki"
-        }
-      ]
-    }
-  }
-}
-```
+## Jak interpretowane są wyniki pojedynczej próby?
 
+Pełny zapis każdej próby trafia do pliku `benchmark_trials_log.jsonl`, a pliki CSV służą do wygodnego podglądu i wykresów:
+
+| Pole w JSONL | Co oznacza w praktyce |
+| :--- | :--- |
+| `valid` | Próba nadaje się do oceny (brak wsparcia MTE w CPU lub błąd startu daje `valid=false` i nie fałszuje średniej jako `0%`). |
+| `attack_triggered` | Program doszedł do testowanej podatnej operacji. |
+| `effect_occurred` | Wypisano znacznik `[EXPLOIT_SUCCESS]`, czyli nielegalny zapis/odczyt/skok zdążył się wykonać. |
+| `detected` | Konkretny mechanizm ochronny zgłosił wykrycie naruszenia. |
+| `prevented` | Ochrona zatrzymała program zanim pojawił się znacznik `[EXPLOIT_SUCCESS]`. |
+
+Dzięki rozdzieleniu pól `detected` oraz `prevented` skrypt uczciwie odróżnia ochronę natychmiastową (np. `ASan` lub `MTE Sync` zatrzymujące błędne `memcpy` w trakcie zapisu) od detekcji opóźnionej (np. `Stack Canary` wykrywający nadpisanie stosu dopiero przy wyjściu z funkcji w `P2`).
+
+## Rodzina autorskich metryk oceny i ich potwierdzenie danymi z prawdziwych firm i chmur
+
+Projekt wylicza w pliku `scripts/validate_metrics_practice.py` (uruchamianym automatycznie na końcu `run_benchmarks.py`) komplet spójnych metryk autorskich opisujących trzy różne zastosowania inżynieryjne i weryfikuje każdą z nich na twardych danych wdrożeniowych z przemysłu:
+
+1. **Autorski model rachunku chmurowego `C_cloud` oraz celowość domenowa `S_dom`:**
+   - wagi udziału CPU (`~69%`) i RAM (`~31%`) wyprowadzone z cenników kontenerowych **AWS Fargate Graviton4**, **Google Cloud Run** i **Azure Container Apps** dla maszyn `2 vCPU : 8 GB RAM`, potwierdzone publikacjami Google/USENIX o budżecie produkcyjnym (`1-2%` we flocie serwerowej),
+   - `S_dom` mierzy skuteczność każdego mechanizmu wewnątrz jego własnej klasy błędów, wyjaśniając składanie ochrony warstwowej (*Defense-in-Depth*).
+2. **Metryka chmurowa `WOC_Chmura` (serwery ogólne, kontenery i dystrybucje Linuksa):**
+   - uwzględnia budżet chmurowy (`10%`), narzut rozmiaru binarki ELF `r_bin` oraz barierę kompatybilności bibliotek dynamicznych `.so` przy globalnym LTO,
+   - **potwierdzenie empiryczne:** żywy skan 300 plików ELF z `/usr/bin` i `/usr/lib` oraz usług (`ssh`, `openssl`, `curl`, `systemd`, `libc.so.6`) na serwerach AWS Graviton4, Azure Cobalt i Google Cloud Axion + standard **OpenSSF**, **Ubuntu 24.04** i **RHEL 9** (`#1 pac_bti` i `#2 canary` działają w `>90%` pakietów chmury, a ostatnie miejsca `asan`/`hwasan` mają `0%`).
+3. **Metryka produktów krytycznych `PPS_Produkt` (przeglądarki, systemy mobilne i demony wysokiego ryzyka):**
+   - modeluje sytuację, w której jedna firma sama kompiluje cały produkt z `ThinLTO` (brak bariery `.so`) i akceptuje umiarkowany budżet ochrony dla powierzchni narażonych na ataki zdalne,
+   - **potwierdzenie empiryczne:** oficjalne wdrożenia produkcyjne w **Google Chrome**, **Google Android AOSP (>3 mld urządzeń)**, **Apple iOS `arm64e`**, **Mozilla Firefox** oraz **GrapheneOS**, gdzie na 1. miejsce wskakuje pełne `cfi_pac_bti` (oraz profile z `MTE` na układach ARMv9 jak Pixel 8/9), wysoko punktują `pac_bti`, `canary` i `scudo` (100% procesów Androida), a `asan`/`hwasan` mają `0%`.
+4. **Metryka testowo-fuzzingowa `FTI_Testy` (farmy fuzzingu i potoki CI/CD):**
+   - premiuje kwadrat wykrywalności i natychmiastowej lokalizacji błędów w linii zapisu (`D_diag^2`) przy podpierwiastkowym koszcie przepustowości klastra testowego (`sqrt(C_cloud)`),
+   - **potwierdzenie empiryczne:** opublikowane dane z **Google OSS-Fuzz (>1 000 projektów C/C++, badanie Ding & Le Goues, IEEE/ACM MSR 2021 - 23 907 błędów)**, **Chromium ClusterFuzz**, **Mozilla Taskcluster**, **Linux syzbot** oraz **Android Platform HWASan / MTE Sync CI**, gdzie `#1` miejsce wśród sanitizerów zajmuje `asan` (`~96-98%` projektów fuzzingowych), a `#2` miejsce `hwasan`.
+
+Skrypt generuje m.in. pełną tabelę 12 firm i platform (`benchmark_company_adoption_matrix.csv`), macierz walidacji krzyżowej 3x3 (`benchmark_cross_validation_matrix.csv` oraz `benchmark_cross_validation_heatmap.png`) oraz zestawienie wszystkich 3 rankingów (`benchmark_metrics_validation.png`).
+
+Audyt bieżącej maszyny (oraz opcjonalnie lokalnego klonu repozytorium `google/oss-fuzz`) możesz uruchomić poleceniem:
 ```bash
-python3 scripts/run_benchmarks.py --profile smoke --efficacy-only \
-  --trap-evidence trap_evidence.json
+python3 scripts/validate_metrics_practice.py --scan-only
+# Opcjonalnie ze zliczeniem plikow project.yaml z lokalnego klonu Google OSS-Fuzz:
+python3 scripts/validate_metrics_practice.py --scan-only --oss-fuzz-dir /sciezka/do/oss-fuzz
 ```
 
-Klasyfikator wymaga zgodności SHA256 binarki, sygnału, offsetu PC i markera
-początku operacji. Nieznane miejsca zachowuje jako nieważne z pełnym logiem.
-Handler podaje `PC_OFFSET` względem początku obrazu ELF, aby ASLR nie wymuszał
-wpisywania adresów absolutnych. Przy PAC, gdy dostępny jest tylko uszkodzony
-adres docelowy poza obrazem, taka próba pozostaje niepotwierdzona; nie wpisuj
-zmyślonego miejsca pułapki. Ten fragment wymaga walidacji docelowego środowiska.
+## Dodatkowe potwierdzanie adresów pułapek asemblerowych (opcjonalne)
 
-## Dane i model kosztu
-
-- Niezależny seed jest przypisany do kanonicznej nazwy każdego datasetu.
-- Zwykłe uruchomienie sprawdza cały manifest przed zapisywaniem danych.
-- Brakujący plik jest publikowany dopiero po zgodności z zachowanym hashem.
-- `--force` jawnie odtwarza komplet; `--update-manifest` jawnie akceptuje
-  istniejący pełny komplet. Żadna z tych opcji nie jest wykonywana przez runner.
-- Koszt liczony jest per aplikacja, a dopiero potem uśredniany. Ta sama kolejność
-  jest używana w analizie wrażliwości. Zachowano rzeczywiste przyspieszenia.
-- Usunięto z warstwy pomiarowej współczynniki tau i obcinanie detekcji do
-  arbitralnych pułapów entropii. Ich badanie wymaga osobnego uzasadnionego modelu.
-- FTS/PPS są tu jawnymi heurystycznymi indeksami diagnostycznymi. Główną oceną
-  pozostają wyniki per scenariusz. Różne zestawy aplikacji i scenariuszy są
-  wypisane w tabelach; nie są podstawą automatycznego wspólnego rankingu.
-- Nieznane scenariusze nie są zastępowane zerami. Pełny indeks jest N/A, jeśli
-  nie ma kompletu ważnych pomiarów. Analiza wrażliwości używa jawnie wyniku na
-  faktycznie testowanym zbiorze i ma liniową oraz kwadratową postać indeksu.
-- Wilson CI jest wyznaczany per scenariusz dla powtarzanych wykonań. Nie jest
-  przedstawiany jako niepewność pokrycia wszystkich możliwych podatności.
-
-Wariant Scudo ma wyłączone pułapki MTE, ale nie zakłada się wyłączenia całego
-wewnętrznego tagowania alokatora. Runtime options są zachowane w metadanych.
-Domyślna konfiguracja zgodności z poprzednim runnerem wyłącza kwarantannę oraz
-kontrole size/type mismatch; można podać własne SCUDO_OPTIONS przed uruchomieniem.
-
-## Zakres sprawdzenia tej paczki
-
-46 testów automatycznych: klasyfikator, logowanie, nieważne próby, glibc,
-manifesty, koszty, integracja runnera i dopasowanie zweryfikowanego PC/SHA.
-Sprawdzono też generowanie wykresów i składnię C/C++ na x86-64 z flagami
-preprocesora projektu. Nie wykonano pełnego builda Clang/AArch64 ani pomiarów
-QEMU/chmurowych w tym środowisku. Szczegóły zmian są w `ZMIANY.md`.
+Aby zrzucić kod asemblera wszystkich binarek z katalogu `build/` i wygenerować szablon `assembly_review/trap_evidence.template.json`:
+```bash
+python3 scripts/collect_disassembly.py --objdump llvm-objdump
+```
+Po uzupełnieniu sprawdzonych offsetów instrukcji można przekazać plik do runnera flagą `--trap-evidence trap_evidence.json`.

@@ -1,4 +1,4 @@
-# Konfiguracja providera Azure dla Terraform
+# Konfiguracja Terraform dla chmury Microsoft Azure (procesory Cobalt ARM64)
 terraform {
   required_version = ">= 1.5.0"
   required_providers {
@@ -21,7 +21,7 @@ provider "azurerm" {
   features {}
 }
 
-# 1. Grupa zasobów (Resource Group)
+# Osobna grupa zasobów, żeby łatwo posprzątać wszystko jednym poleceniem
 resource "azurerm_resource_group" "rg" {
   name     = var.resource_group_name
   location = var.location
@@ -31,7 +31,7 @@ resource "azurerm_resource_group" "rg" {
   }
 }
 
-# 2. Sieć wirtualna i podsieć
+# Sieć wirtualna i podsieć
 resource "azurerm_virtual_network" "vnet" {
   name                = "vnet-thesis-arm64"
   address_space       = ["10.0.0.0/16"]
@@ -46,16 +46,16 @@ resource "azurerm_subnet" "subnet" {
   address_prefixes     = ["10.0.1.0/24"]
 }
 
-# 3. Publiczny adres IP
+# Stały publiczny adres IP do połączenia przez SSH
 resource "azurerm_public_ip" "pip" {
-  name                = "pip-thesis-cobalt100"
+  name                = "pip-thesis-cobalt"
   location            = azurerm_resource_group.rg.location
   resource_group_name = azurerm_resource_group.rg.name
   allocation_method   = "Static"
   sku                 = "Standard"
 }
 
-# 4. Sieciowa grupa bezpieczeństwa (Firewall - tylko SSH)
+# Reguła firewall wpuszczająca tylko ruch SSH (port 22)
 resource "azurerm_network_security_group" "nsg" {
   name                = "nsg-thesis-arm64"
   location            = azurerm_resource_group.rg.location
@@ -74,9 +74,9 @@ resource "azurerm_network_security_group" "nsg" {
   }
 }
 
-# 5. Karta sieciowa (NIC)
+# Karta sieciowa podpięta do maszyny
 resource "azurerm_network_interface" "nic" {
-  name                = "nic-thesis-cobalt100"
+  name                = "nic-thesis-cobalt"
   location            = azurerm_resource_group.rg.location
   resource_group_name = azurerm_resource_group.rg.name
 
@@ -93,7 +93,7 @@ resource "azurerm_network_interface_security_group_association" "nic_nsg" {
   network_security_group_id = azurerm_network_security_group.nsg.id
 }
 
-# 6. Automatyczny klucz SSH RSA (Azure wymaga kluczy RSA dla maszyn wirtualnych)
+# Automatyczny klucz SSH RSA 4096-bit zapisywany lokalnie na dysku
 resource "tls_private_key" "ssh_key" {
   algorithm = "RSA"
   rsa_bits  = 4096
@@ -105,9 +105,9 @@ resource "local_file" "private_key" {
   file_permission = "0600"
 }
 
-# 7. Maszyna wirtualna ARM64 — Microsoft Cobalt 100 (Neoverse-N2)
+# Maszyna wirtualna z procesorem Microsoft Cobalt (ARMv9)
 resource "azurerm_linux_virtual_machine" "vm" {
-  name                  = "vm-thesis-cobalt100"
+  name                  = "vm-thesis-cobalt"
   location              = azurerm_resource_group.rg.location
   resource_group_name   = azurerm_resource_group.rg.name
   network_interface_ids = [azurerm_network_interface.nic.id]
@@ -125,7 +125,7 @@ resource "azurerm_linux_virtual_machine" "vm" {
     disk_size_gb         = 30
   }
 
-  # Ubuntu 24.04 LTS Noble dla architektury ARM64
+  # Oficjalny obraz Ubuntu 24.04 LTS Noble dla architektury ARM64
   source_image_reference {
     publisher = "Canonical"
     offer     = "ubuntu-24_04-lts"
@@ -133,16 +133,15 @@ resource "azurerm_linux_virtual_machine" "vm" {
     version   = "latest"
   }
 
-  # Automatyczna instalacja zależności przez cloud-init
   custom_data = filebase64("${path.module}/cloud-init.yaml")
 
   tags = {
-    Project     = "Master-Thesis"
-    Architecture = "ARM64-Cobalt100"
+    Project      = "Master-Thesis"
+    Architecture = "ARM64-Cobalt"
   }
 }
 
-# 8. Automatyczne wyłączanie maszyny codziennie o 21:00 (bezpiecznik finansowy)
+# Automatyczne wyłączanie maszyny codziennie o 21:00 jako zabezpieczenie przed kosztami
 resource "azurerm_dev_test_global_vm_shutdown_schedule" "auto_shutdown" {
   virtual_machine_id = azurerm_linux_virtual_machine.vm.id
   location           = azurerm_resource_group.rg.location
@@ -155,4 +154,3 @@ resource "azurerm_dev_test_global_vm_shutdown_schedule" "auto_shutdown" {
     enabled = false
   }
 }
-

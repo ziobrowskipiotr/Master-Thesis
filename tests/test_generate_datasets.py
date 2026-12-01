@@ -1,4 +1,8 @@
-"""Regression tests for deterministic datasets and fail-closed manifests."""
+"""
+Testy generatora deterministycznych zbiorów danych oraz weryfikacji manifestu SHA-256.
+Sprawdzają ochronę przed częściowym nadpisaniem danych, symlinkami i uszkodzonym manifestem.
+"""
+
 import contextlib
 import importlib.util
 import io
@@ -19,11 +23,15 @@ class DatasetGeneratorTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.output = Path(self.temporary.name) / "data"
-        counts = patch.dict(generator.RECORD_COUNTS, {
-            "dataset_small.bin": 3,
-            "dataset_medium.bin": 5,
-            "dataset_large.bin": 7,
-        }, clear=True)
+        counts = patch.dict(
+            generator.RECORD_COUNTS,
+            {
+                "dataset_small.bin": 3,
+                "dataset_medium.bin": 5,
+                "dataset_large.bin": 7,
+            },
+            clear=True,
+        )
         counts.start()
         self.addCleanup(counts.stop)
 
@@ -45,6 +53,7 @@ class DatasetGeneratorTests(unittest.TestCase):
         self.assertEqual(code, 0, message)
 
     def test_missing_dataset_regenerates_identically_without_rewriting_manifest(self):
+        # Usunięcie jednego pliku pozwala go odtworzyć co do bajtu bez ruszania manifestu
         manifest = self.create()
         original_manifest = manifest.read_bytes()
         medium = self.output / "dataset_medium.bin"
@@ -56,6 +65,7 @@ class DatasetGeneratorTests(unittest.TestCase):
         self.assertEqual(manifest.read_bytes(), original_manifest)
 
     def test_corrupted_and_missing_aborts_before_writing_any_dataset(self):
+        # Gdy inny istniejący plik jest uszkodzony, generator przerywa pracę zanim zapisze cokolwiek nowego
         manifest = self.create()
         original_manifest = manifest.read_bytes()
         small = self.output / "dataset_small.bin"
@@ -72,6 +82,7 @@ class DatasetGeneratorTests(unittest.TestCase):
         self.assertEqual(self.run_generator("--verify")[0], 1)
 
     def test_force_restores_complete_canonical_set(self):
+        # Flaga --force celowo naprawia cały komplet danych i odświeża manifest
         manifest = self.create()
         originals = {name: (self.output / name).read_bytes() for name in generator.DATASET_NAMES}
         (self.output / "dataset_small.bin").write_bytes(b"corrupted")
@@ -128,6 +139,7 @@ class DatasetGeneratorTests(unittest.TestCase):
         self.assertFalse(any(p.is_dir() for p in self.output.iterdir()))
 
     def test_output_directory_does_not_change_seed_or_manifest(self):
+        # Zmiana katalogu docelowego nie zmienia zawartości plików ani ich sum SHA-256
         manifest = self.create()
         alternate = Path(self.temporary.name) / "relocated"
         code, message = self.run_generator(output=alternate)

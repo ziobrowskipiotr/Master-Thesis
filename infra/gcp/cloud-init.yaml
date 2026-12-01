@@ -2,11 +2,13 @@
 package_update: true
 package_upgrade: false
 
+# Zestaw kompilatorów i bibliotek Pythona potrzebnych do uruchomienia testów
 packages:
   - build-essential
   - clang
   - llvm
   - lld
+  - ccache
   - cmake
   - ninja-build
   - time
@@ -14,11 +16,15 @@ packages:
   - binutils
   - python3
   - python3-pip
+  - python3-numpy
   - python3-pandas
   - python3-matplotlib
   - python3-seaborn
 
+# Pobieramy repozytorium projektu i od razu budujemy zbiory danych wejściowych
 runcmd:
-  - echo "GCP ARM64 VM gotowa do badan!" > /etc/motd
+  - echo "Maszyna GCP Axion ARM64 jest gotowa do pomiarow!" > /etc/motd
+  - id -u piotr >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo piotr
   - git clone https://github.com/ziobrowskipiotr/Master-Thesis.git /home/piotr/Master-Thesis || true
   - chown -R piotr:piotr /home/piotr/Master-Thesis || true
+  - su - piotr -c "cd /home/piotr/Master-Thesis && python3 scripts/generate_datasets.py --force" || true
