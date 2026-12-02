@@ -35,10 +35,11 @@ Projekt zestawia ze sobą **3 autorskie mikro-aplikacje w C/C++** zawierające �
 
 - `apps/` oraz `common/utils.h` - kod źródłowy aplikacji testowych i obsługi sygnałów sprzętowych
 - `CMakeLists.txt` - definicje wszystkich wariantów kompilacji dla `Clang` i linkera `LLD`
-- `scripts/` - generator danych wejściowych, klasyfikator wyników, model kosztów i skrypt pomiarowy
+- `scripts/` - generator danych wejściowych, klasyfikator wyników, model kosztów, moduł metryk autorskich (`author_metrics.py`) i skrypt pomiarowy
+- `docs/AUTHOR_METRICS.md` - wyprowadzenie matematyczne metryk autorskich (`WOC`, `PPS`, `FTI`), macierze empiryczne i bibliografia naukowa
 - `scripts/vm/` - skrypty uruchamiające lokalną maszynę `QEMU ARM64` z pełną obsługą `MTE`, `PAC` i `BTI`
 - `infra/aws/`, `infra/azure/`, `infra/gcp/` - gotowe konfiguracje `Terraform` dla fizycznych procesorów chmurowych ARMv9 (`AWS Graviton4`, `Azure Cobalt`, `Google Cloud Axion`)
-- `tests/` - 61 testów jednostkowych pilnujących poprawności klasyfikatora, manifestów danych, modelu kosztów i walidacji wszystkich metryk autorskich
+- `tests/` - testy jednostkowe pilnujące poprawności klasyfikatora, manifestów danych, modelu kosztów i metryk autorskich
 
 ## Szybki start
 
@@ -87,30 +88,28 @@ Pełny zapis każdej próby trafia do pliku `benchmark_trials_log.jsonl`, a plik
 
 Dzięki rozdzieleniu pól `detected` oraz `prevented` skrypt uczciwie odróżnia ochronę natychmiastową (np. `ASan` lub `MTE Sync` zatrzymujące błędne `memcpy` w trakcie zapisu) od detekcji opóźnionej (np. `Stack Canary` wykrywający nadpisanie stosu dopiero przy wyjściu z funkcji w `P2`).
 
-## Rodzina autorskich metryk oceny i ich potwierdzenie danymi z prawdziwych firm i chmur
+## Autorskie metryki oceny i walidacja empiryczna
 
-Projekt wylicza w pliku `scripts/validate_metrics_practice.py` (uruchamianym automatycznie na końcu `run_benchmarks.py`) komplet spójnych metryk autorskich opisujących trzy różne zastosowania inżynieryjne i weryfikuje każdą z nich na twardych danych wdrożeniowych z przemysłu:
+Zwięzły moduł obliczeniowy `scripts/author_metrics.py` (uruchamiany automatycznie na końcu `run_benchmarks.py`) wylicza trzy wskaźniki decyzyjne dopasowane do odmiennych środowisk inżynierskich. Pełne wyprowadzenie wzorów, uzasadnienie progów z literatury (ISCA, USENIX Security, USENIX ATC, IEEE/ACM MSR, NDSS) oraz źródłowe macierze binarne znajdują się w pliku [`docs/AUTHOR_METRICS.md`](docs/AUTHOR_METRICS.md):
 
-1. **Autorski model rachunku chmurowego `C_cloud` oraz celowość domenowa `S_dom`:**
-   - wagi udziału CPU (`~69%`) i RAM (`~31%`) wyprowadzone z cenników kontenerowych **AWS Fargate Graviton4**, **Google Cloud Run** i **Azure Container Apps** dla maszyn `2 vCPU : 8 GB RAM`, potwierdzone publikacjami Google/USENIX o budżecie produkcyjnym (`1-2%` we flocie serwerowej),
-   - `S_dom` mierzy skuteczność każdego mechanizmu wewnątrz jego własnej klasy błędów, wyjaśniając składanie ochrony warstwowej (*Defense-in-Depth*).
-2. **Metryka chmurowa `WOC_Chmura` (serwery ogólne, kontenery i dystrybucje Linuksa):**
-   - uwzględnia budżet chmurowy (`10%`), narzut rozmiaru binarki ELF `r_bin` oraz barierę kompatybilności bibliotek dynamicznych `.so` przy globalnym LTO,
-   - **potwierdzenie empiryczne:** żywy skan 300 plików ELF z `/usr/bin` i `/usr/lib` oraz usług (`ssh`, `openssl`, `curl`, `systemd`, `libc.so.6`) na serwerach AWS Graviton4, Azure Cobalt i Google Cloud Axion + standard **OpenSSF**, **Ubuntu 24.04** i **RHEL 9** (`#1 pac_bti` i `#2 canary` działają w `>90%` pakietów chmury, a ostatnie miejsca `asan`/`hwasan` mają `0%`).
-3. **Metryka produktów krytycznych `PPS_Produkt` (przeglądarki, systemy mobilne i demony wysokiego ryzyka):**
-   - modeluje sytuację, w której jedna firma sama kompiluje cały produkt z `ThinLTO` (brak bariery `.so`) i akceptuje umiarkowany budżet ochrony dla powierzchni narażonych na ataki zdalne,
-   - **potwierdzenie empiryczne:** oficjalne wdrożenia produkcyjne w **Google Chrome**, **Google Android AOSP (>3 mld urządzeń)**, **Apple iOS `arm64e`**, **Mozilla Firefox** oraz **GrapheneOS**, gdzie na 1. miejsce wskakuje pełne `cfi_pac_bti` (oraz profile z `MTE` na układach ARMv9 jak Pixel 8/9), wysoko punktują `pac_bti`, `canary` i `scudo` (100% procesów Androida), a `asan`/`hwasan` mają `0%`.
-4. **Metryka testowo-fuzzingowa `FTI_Testy` (farmy fuzzingu i potoki CI/CD):**
-   - premiuje kwadrat wykrywalności i natychmiastowej lokalizacji błędów w linii zapisu (`D_diag^2`) przy podpierwiastkowym koszcie przepustowości klastra testowego (`sqrt(C_cloud)`),
-   - **potwierdzenie empiryczne:** opublikowane dane z **Google OSS-Fuzz (>1 000 projektów C/C++, badanie Ding & Le Goues, IEEE/ACM MSR 2021 - 23 907 błędów)**, **Chromium ClusterFuzz**, **Mozilla Taskcluster**, **Linux syzbot** oraz **Android Platform HWASan / MTE Sync CI**, gdzie `#1` miejsce wśród sanitizerów zajmuje `asan` (`~96-98%` projektów fuzzingowych), a `#2` miejsce `hwasan`.
+1. **Model rachunku chmurowego `C_cloud` oraz celowość domenowa `S_dom`:**
+   - wagi udziału CPU (`68,9%`) i RAM (`31,1%`) wyprowadzone z cenników **AWS Fargate Graviton**, **Google Cloud Run** i **Azure Container Apps** (`2 vCPU : 8 GB RAM`),
+   - `S_dom` mierzy skuteczność mechanizmu wewnątrz jego docelowej klasy błędów, a `E_prod` i `D_CVE` ważą klasy luk zgodnie z rozkładem CVE (MSRC / Chromium / AOSP).
+2. **`WOC` — Wskaźnik Opłacalności Chmurowej (dystrybucje Linuksa, kontenery, serwery ogólne):**
+   - uwzględnia budżet floty serwerowej (`tau_cloud = 5%`), logarytmiczny narzut rozmiaru ELF `1 + ln(r_bin)` oraz kompatybilność ABI bibliotek dynamicznych `.so`,
+   - zestawiany ze skanem **stałej bazy 100 standardowych programów i bibliotek ELF64 Linuksa** (`50` programów + `50` bibliotek `.so`, zapisywanych z nazwy do `benchmark_scanned_elf_list.csv`).
+3. **`PPS` — Wskaźnik Ochrony Produktów Krytycznych (monolityczne aplikacje i systemy ARM64):**
+   - modeluje pełną kontrolę nad budowaniem `ThinLTO` (brak kary `.so`, budżet `tau_product = 25%`),
+   - zestawiany z jawną macierzą incydencji `{0; 0,5; 1}` dla 5 udokumentowanych platform (`Android 15 AOSP`, `Chromium`, `Apple iOS arm64e`, `GrapheneOS`, `Firefox`).
+4. **`FTI` — Wskaźnik Testowania i Fuzzingu (klastry fuzzingu i potoki CI/CD):**
+   - relacja kwadratu wyroczni detekcyjnej `D_CVE^2` do pierwiastka kosztu obliczeniowego `sqrt(C_cloud)`,
+   - zestawiany z macierzą 4 ekosystemów (`Google OSS-Fuzz`, `ClusterFuzz`, `Android CI`, `Firefox/syzbot`) oraz opcjonalnym skanem plików `project.yaml`.
 
-Skrypt generuje m.in. pełną tabelę 12 firm i platform (`benchmark_company_adoption_matrix.csv`), macierz walidacji krzyżowej 3x3 (`benchmark_cross_validation_matrix.csv` oraz `benchmark_cross_validation_heatmap.png`) oraz zestawienie wszystkich 3 rankingów (`benchmark_metrics_validation.png`).
-
-Audyt bieżącej maszyny (oraz opcjonalnie lokalnego klonu repozytorium `google/oss-fuzz`) możesz uruchomić poleceniem:
+Przeliczenie metryk lub sam skan binarek ELF bieżącego systemu:
 ```bash
-python3 scripts/validate_metrics_practice.py --scan-only
-# Opcjonalnie ze zliczeniem plikow project.yaml z lokalnego klonu Google OSS-Fuzz:
-python3 scripts/validate_metrics_practice.py --scan-only --oss-fuzz-dir /sciezka/do/oss-fuzz
+python3 scripts/author_metrics.py --results-dir results/aws_graviton4
+python3 scripts/author_metrics.py --scan-only
+python3 scripts/author_metrics.py --scan-only --oss-fuzz-dir /sciezka/do/oss-fuzz
 ```
 
 ## Dodatkowe potwierdzanie adresów pułapek asemblerowych (opcjonalne)

@@ -11,9 +11,9 @@ variable "resource_group_name" {
 }
 
 variable "vm_size" {
-  description = "Rozmiar maszyny ARM64: Standard_D2ps_v6 (Cobalt 100) lub Standard_D2ps_v7 (Cobalt 200), 2 vCPU i 8 GB RAM"
+  description = "Rozmiar maszyny ARM64: Standard_D2ps_v7 (Cobalt 200) lub Standard_D2ps_v6 (Cobalt 100), 2 vCPU i 8 GB RAM"
   type        = string
-  default     = "Standard_D2ps_v6"
+  default     = "Standard_D2ps_v7"
 }
 
 variable "admin_username" {

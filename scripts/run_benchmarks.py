@@ -41,11 +41,12 @@ from benchmark_models import (
 )
 import generate_datasets
 from trap_evidence import load_trap_evidence
-from validate_metrics_practice import (
-    COMPANY_ADOPTION_MATRIX,
+from author_metrics import (
     average_multicloud_weights,
+    build_incidence_table_rows,
     compute_author_metrics,
     compute_cross_validation_matrix,
+    compute_parameter_sensitivity,
     plot_validation_charts,
     scan_system_elf_binaries,
     validate_metrics_against_practice,
@@ -148,7 +149,7 @@ def workloads(dataset_name="small", root_dir=None):
                 "disp_D0_cfi_pac_bti_mte_fortify_bounds",
                 "disp_D0_asan",
             ],
-            500000,
+            5000000,
         ),
     }
 
@@ -787,9 +788,15 @@ def gather_environment_metadata(run_id, args, note=None):
             for line in cpuinfo.splitlines()
             if "Features" in line
         )
+        cpu_low = cpuinfo.lower()
+        meta["is_emulated_cpu"] = (
+            "qemu" in (note or "").lower()
+            or ("0x00" in cpu_low and "0x051" in cpu_low)
+        )
     except OSError:
         meta["cpuinfo_summary"] = []
         meta["cpu_has_mte"] = None
+        meta["is_emulated_cpu"] = "qemu" in (note or "").lower()
 
     for tool_name, cmd in (
         ("clang_version", ["clang", "--version"]),
@@ -1287,7 +1294,7 @@ def main(argv=None):
         print("\n[+] Faza wydajnosciowa...")
         perf_log_path = out_dir / "benchmark_performance_log.jsonl"
 
-        with perf_log_path.open("a", encoding="utf-8") as perf_log:
+        with perf_log_path.open("a", encoding="utf-8", buffering=1) as perf_log:
             for app_group, (executables, arg_val) in perf_apps.items():
                 print(f"  -> Grupa aplikacji: {app_group}")
                 unsupported_exes = set()
@@ -1495,8 +1502,8 @@ def main(argv=None):
 
         system_scan = None
         if not args.efficacy_only:
-            print("\n[+] Audyt zabezpieczen prawdziwych programow na tej maszynie (/usr/bin, /usr/lib)...")
-            system_scan = scan_system_elf_binaries(max_binaries=300)
+            print("\n[+] Audyt zabezpieczen stalej bazy 100 programow i bibliotek ELF systemu...")
+            system_scan = scan_system_elf_binaries(max_binaries=100)
             (out_dir / "benchmark_system_packages_scan.json").write_text(
                 json.dumps(system_scan, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
@@ -1517,8 +1524,13 @@ def main(argv=None):
                     out_dir / "benchmark_cloud_flagship_binaries.csv",
                     system_scan["flagship_binaries"],
                 )
+            if system_scan.get("scanned_binaries"):
+                _write_csv(
+                    out_dir / "benchmark_scanned_elf_list.csv",
+                    system_scan["scanned_binaries"],
+                )
 
-        _write_csv(out_dir / "benchmark_company_adoption_matrix.csv", list(COMPANY_ADOPTION_MATRIX))
+        _write_csv(out_dir / "benchmark_company_adoption_matrix.csv", build_incidence_table_rows())
 
         author_rows = compute_author_metrics(
             efficacy_rows,
@@ -1531,24 +1543,38 @@ def main(argv=None):
             public_author_fields = [k for k in author_rows[0].keys() if not k.startswith("_")]
             _write_csv(out_dir / "benchmark_author_metrics.csv", author_rows, fieldnames=public_author_fields)
 
-            print("\n[+] Zestawienie wszystkich autorskich metryk (Chmura / Produkty Big Tech / Testy i Fuzzing):")
+            print("\n[+] Zestawienie metryk autorskich (WOC / PPS / FTI):")
             for r_woc in author_rows:
                 woc_s = f"#{r_woc['Miejsce_WOC']} ({r_woc['WOC_Chmura (pkt)']:.2f})" if r_woc.get("WOC_Chmura (pkt)") is not None else "N/A"
                 pps_s = f"#{r_woc['Miejsce_PPS_Produkt']} ({r_woc['PPS_Produkt (pkt)']:.2f})" if r_woc.get("PPS_Produkt (pkt)") is not None else "N/A"
                 fti_s = f"#{r_woc['Miejsce_FTI_Testy']} ({r_woc['FTI_Testy_Fuzzing (pkt)']:.2f})" if r_woc.get("FTI_Testy_Fuzzing (pkt)") is not None else "N/A"
                 print(
-                    f"    {r_woc['Mechanizm']:32s} | WOC_Chmura: {woc_s:12s} | "
-                    f"PPS_Produkt: {pps_s:12s} | FTI_Testy: {fti_s:12s}"
+                    f"    {r_woc['Mechanizm']:32s} | WOC: {woc_s:12s} | "
+                    f"PPS: {pps_s:12s} | FTI: {fti_s:12s}"
                 )
 
-            val_checks, abl_rows = validate_metrics_against_practice(author_rows, system_scan=system_scan)
+            val_checks, abl_rows = validate_metrics_against_practice(
+                author_rows,
+                system_scan=system_scan,
+                is_emulated=bool(env_meta.get("is_emulated_cpu")),
+            )
             if val_checks:
                 _write_csv(out_dir / "benchmark_metrics_validation.csv", val_checks)
-                print("\n[+] Potwierdzenie zasadnosci wszystkich metryk danymi z praktyki:")
+                print("\n[+] Podsumowanie walidacji metryk:")
                 for chk in val_checks:
-                    print(f"  * [{chk['Metryka']}] {chk['Wniosek']}")
+                    print(f"  * [{chk['Metryka']}:{chk['Status']}] {chk['Test']} -> {chk['Wartosc']}")
             if abl_rows:
                 _write_csv(out_dir / "benchmark_metrics_ablation.csv", abl_rows)
+
+            param_sens_rows = compute_parameter_sensitivity(
+                efficacy_rows,
+                perf_summary_rows,
+                binary_metrics=binary_metrics,
+                attack_classes=attack_classes,
+                system_scan=system_scan,
+            )
+            if param_sens_rows:
+                _write_csv(out_dir / "benchmark_metrics_sensitivity.csv", param_sens_rows)
 
             cross_rows = compute_cross_validation_matrix(author_rows)
             if cross_rows:

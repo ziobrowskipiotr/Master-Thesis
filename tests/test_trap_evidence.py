@@ -41,6 +41,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(confirm_trap(observed, "test", "b" * 64, evidence)["detected"])
         mismatch = {**observed, "stderr": "[!] PC_OFFSET: 0x1238\n"}
         self.assertFalse(confirm_trap(mismatch, "test", "a" * 64, evidence)["detected"])
+        wrong_signal = {**observed, "signal": "SIGSEGV"}
+        self.assertFalse(confirm_trap(wrong_signal, "test", "a" * 64, evidence)["detected"])
         startup = {**observed, "invalid_reason": "initialization_or_runtime_failure"}
         self.assertFalse(confirm_trap(startup, "test", "a" * 64, evidence)["detected"])
 

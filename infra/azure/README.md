@@ -1,6 +1,6 @@
 # Azure ARM64 (Microsoft Cobalt) - środowisko pomiarowe
 
-Ta konfiguracja Terraform uruchamia maszynę wirtualną **ARM64** w chmurze Microsoft Azure z procesorem z rodziny **Microsoft Cobalt** (**ARMv9-A**: domyślnie `Standard_D2ps_v6` na rdzeniach Neoverse-N2 Cobalt 100 lub opcjonalnie `Standard_D2ps_v7` na Cobalt 200).
+Ta konfiguracja Terraform uruchamia maszynę wirtualną **ARM64** w chmurze Microsoft Azure z procesorem z rodziny **Microsoft Cobalt** (**ARMv9-A**: domyślnie `Standard_D2ps_v7` na Cobalt 200 lub opcjonalnie `Standard_D2ps_v6` na Cobalt 100).
 
 Parametry domyślnej maszyny:
 - **2 vCPU** oraz **8 GB RAM** w regionie `swedencentral`
@@ -21,7 +21,7 @@ cd infra/azure
 terraform init
 terraform apply -auto-approve
 ```
-*(Jeśli masz odblokowany limit na nowszą serię v7, możesz dodać `-var="vm_size=Standard_D2ps_v7"`).*
+*(Opcjonalnie dla starszej serii v6 / Cobalt 100 możesz dodać `-var="vm_size=Standard_D2ps_v6"`).*
 
 ### 3. Sprawdzenie flag procesora i zakończenia instalacji pakietów
 ```bash

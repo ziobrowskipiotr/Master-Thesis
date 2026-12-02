@@ -197,6 +197,61 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("heap-buffer-overflow", records[1]["stderr"])
             self.assertTrue(records[1]["binary_sha256"])
 
+    def test_shuffle_with_same_seed_is_deterministic(self):
+        # Dwa przebiegi z flagą --shuffle i tym samym --seed muszą dawać identyczną kolejność uruchomień
+        exes = ["var_a", "var_b", "var_c", "var_d", "var_e"]
+
+        def run_with_seed(seed_val):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "data").mkdir()
+                (root / "data/checksums.sha256").write_text("# test\n")
+                (root / "build").mkdir()
+                for name in exes:
+                    (root / "build" / name).write_bytes(b"bin")
+                out = root / "out"
+                executed = []
+
+                def fake_eff(exe, *args, **kwargs):
+                    executed.append(exe)
+                    return {
+                        "Wariant": exe,
+                        "Status": "WYKRYTO (1/1)",
+                        "Zablokowano": 1,
+                        "Skutecznosc_Procent": 100.0,
+                        "Prewencja_Procent": 100.0,
+                        "Wykryte_Proby": 1,
+                        "Zablokowane_Proby": 1,
+                        "Skutki_Proby": 0,
+                        "Prewencja_Potwierdzona_Proby": 1,
+                        "Liczba_Prob": 1,
+                        "Proby_Niewazne": 0,
+                        "Sanitizer": "ASan",
+                        "Sygnal": "SIGABRT",
+                        "PC": "0x1",
+                        "ReturnCode": 1,
+                    }
+
+                cfg = ({}, {"P1_heap_overflow": (list(exes), 1)}, {"P1_heap_overflow": "Spatial"})
+                with (
+                    patch.object(runner, "ROOT", root),
+                    patch.object(runner, "workloads", return_value=cfg),
+                    patch.object(runner, "run_efficacy_test", side_effect=fake_eff),
+                    patch.object(runner, "plot_results"),
+                ):
+                    runner.main([
+                        "--profile", "smoke", "--efficacy-only", "--skip-build",
+                        "--shuffle", "--seed", str(seed_val), "--output-dir", str(out),
+                    ])
+                return executed
+
+        order_42_first = run_with_seed(42)
+        order_42_second = run_with_seed(42)
+        order_99 = run_with_seed(99)
+        self.assertEqual(order_42_first, order_42_second)
+        self.assertNotEqual(order_42_first, exes)
+        self.assertNotEqual(order_42_first, order_99)
+
 
 if __name__ == "__main__":
     unittest.main()

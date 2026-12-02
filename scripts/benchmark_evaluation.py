@@ -20,7 +20,9 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from trap_evidence import confirm_trap
 
-DEFAULT_ASAN_OPTIONS = "detect_stack_use_after_return=1"
+# Wyłączamy zewnętrzny llvm-symbolizer (symbolize=0), który na jądrach Linux 6.8+/7.0 ARM64
+# potrafi zakleszczyć się przy wysokim ASLR już po wypisaniu nagłówka błędu ASan.
+DEFAULT_ASAN_OPTIONS = "detect_stack_use_after_return=1:symbolize=0"
 # Dla samodzielnego Scudo włączamy kwarantannę chunków, a dla wariantów sprzętowego MTE
 # zostawiamy zerową kwarantannę, bo ochronę przejmują znaczniki pamięci w CPU.
 DEFAULT_SCUDO_STANDALONE_OPTIONS = (
@@ -503,7 +505,7 @@ def run_efficacy_test(
     last_pc = "Brak"
     last_ret = None
 
-    with jsonl_path.open("a", encoding="utf-8") as log_stream:
+    with jsonl_path.open("a", encoding="utf-8", buffering=1) as log_stream:
         for idx in range(trials):
             obs = evaluate_single_run(
                 executable,

@@ -37,14 +37,24 @@ def pick_objdump(requested):
     return None
 
 
-def is_elf_binary(path):
+def inspect_elf_pie(path):
+    """Zwraca (is_elf, is_pie) na podstawie nagłówka ELF (e_type == ET_DYN == 3)."""
     if not path.is_file() or path.is_symlink():
-        return False
+        return (False, False)
     try:
         with path.open("rb") as f:
-            return f.read(4) == b"\x7fELF"
+            hdr = f.read(20)
+        if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+            return (False, False)
+        endian = "<" if hdr[5] == 1 else ">"
+        e_type = int.from_bytes(hdr[16:18], "little" if endian == "<" else "big")
+        return (True, e_type == 3)
     except OSError:
-        return False
+        return (False, False)
+
+
+def is_elf_binary(path):
+    return inspect_elf_pie(path)[0]
 
 
 def main(argv=None):
@@ -94,13 +104,20 @@ def main(argv=None):
 
     for bin_path in binaries:
         sha = compute_sha256(bin_path)
+        _, is_pie = inspect_elf_pie(bin_path)
+        if not is_pie:
+            print(
+                f"  [OSTRZEZENIE] {bin_path.name} nie jest skompilowany jako PIE (ET_DYN) - "
+                "sprawdz baze obrazu wzgledem PC_OFFSET z utils.h!"
+            )
         template["binaries"][bin_path.name] = {
             "sha256": sha,
+            "is_pie": is_pie,
             "sites": [],
         }
         asm_path = out_dir / f"{bin_path.name}.s"
         res = subprocess.run(
-            [objdump_bin, "-d", str(bin_path)],
+            [objdump_bin, "-d", "-C", str(bin_path)],
             capture_output=True,
             text=True,
         )
